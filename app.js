@@ -1,2801 +1,1179 @@
-/* ============================================================
-   CjayBudgets — app.js
-   Single-file logic. Loaded via <script src="app.js">.
-   ============================================================ */
+/* CjayBudgets — app.js (refresh: Budget / Savings / Stats / Settings)
+   Data compatibility: same localStorage key and entry/savings shapes as v1.
+   New fields (displayName, goals, rules, subs) are additive. */
 (function(){
 'use strict';
-/* ============================================================
-   CONSTANTS
-   ============================================================ */
-const STORAGE_KEY  = 'cjay_budgets_v1';
-const DRIVE_FOLDER = 'CjayBudgets';
-const CLIENT_KEY   = 'cjay_gdrive_client_id';
-
-const MONTHS = ['January','February','March','April','May','June',
-                'July','August','September','October','November','December'];
-const CURRENCY = '₦';
-
-/* ============================================================
-   STATE
-   ============================================================ */
-let state = {
-  entries: [],
-  savings: [],
-  budget: {
-    enabled: false,
-    total: 0,
-    envelopes: []
-  },
-  goal: {
-    enabled: false,
-    label: '',
-    target: 0
-  }
-};
-
-let settings = {
-  lastBudgetSync: null,
-  lastSavingsSync: null,
-  plum: false
-};
-
-let ui = {
-  activeTab: 'budget',
-  viewPeriod: 'month',           // 'month' | 'week' | 'day'
-  year: new Date().getFullYear(),
-  month: new Date().getMonth(),
-  dayAnchor: new Date(),
-  weekAnchor: new Date(),
-  visibleBudgetLimit: 3,
-  visibleSavingsLimit: 8,
-  search: '',
-  typeFilter: '',                // for budget: 'Income' | 'Expense'
-  categoryFilter: '',
-  savingsTypeFilter: '',         // 'deposit' | 'withdrawal'
-    viewOnly: false,
-  editingId: null,
-  budgetCollapsed: false,
-  menuOpen: false
-};
-
-let tokenClient = null;
-let accessToken = null;
-let gapiReady = false;
-let tokenResolvers = [];
-
-/* ============================================================
-   HELPERS
-   ============================================================ */
-function uid(){
-  return Date.now().toString(36) + Math.random().toString(36).slice(2,8);
-}
-
-function todayISO(d){
-  d = d || new Date();
-  return d.getFullYear() + '-' +
-    String(d.getMonth()+1).padStart(2,'0') + '-' +
-    String(d.getDate()).padStart(2,'0');
-}
-
-function esc(s){
-  if(s == null) return '';
-  return String(s).replace(/[&<>"']/g, c => (
-    {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]
-  ));
-}
-
-function fmtNaira(n){
-  const num = Number(n) || 0;
-  const sign = num < 0 ? '-' : '';
-  return sign + CURRENCY + Math.abs(num).toLocaleString('en-NG', {maximumFractionDigits:0});
-}
-
-function fmtNairaCents(n){
-  const num = Number(n) || 0;
-  const sign = num < 0 ? '-' : '';
-  return sign + CURRENCY + Math.abs(num).toLocaleString('en-NG', {minimumFractionDigits:0, maximumFractionDigits:2});
-}
-
-function parseDate(s){
-  if(!s) return null;
-  const d = new Date(s + 'T00:00:00');
-  return isNaN(d.getTime()) ? null : d;
-}
-
-function niceDate(iso){
-  const d = parseDate(iso);
-  if(!d) return '—';
-  return d.toLocaleDateString('en-GB', {weekday:'short', day:'numeric', month:'short', year:'numeric'});
-}
-
-function shortDate(iso){
-  const d = parseDate(iso);
-  if(!d) return '—';
-  const today = new Date();
-  const isToday = d.toDateString() === today.toDateString();
-  const yest = new Date(); yest.setDate(today.getDate()-1);
-  const isYest = d.toDateString() === yest.toDateString();
-  if(isToday) return 'Today';
-  if(isYest) return 'Yesterday';
-  return d.toLocaleDateString('en-GB', {day:'numeric', month:'short'});
-}
-
-function startOfWeek(d){
-  const c = new Date(d.getFullYear(), d.getMonth(), d.getDate());
-  c.setDate(c.getDate() - c.getDay());
-  return c;
-}
-
-function currentAnchorDate(){
-  if(ui.viewPeriod === 'day') return new Date(ui.dayAnchor);
-  if(ui.viewPeriod === 'week') return new Date(ui.weekAnchor);
-  return new Date(ui.year, ui.month, Math.min(new Date().getDate(), 28));
-}
-
-function periodLabelText(){
-  if(ui.viewPeriod === 'month') return MONTHS[ui.month] + ' ' + ui.year;
-  if(ui.viewPeriod === 'week'){
-    const start = startOfWeek(ui.weekAnchor);
-    const end = new Date(start); end.setDate(start.getDate()+6);
-    return start.toLocaleDateString('en-GB',{day:'numeric',month:'short'}) +
-      ' – ' + end.toLocaleDateString('en-GB',{day:'numeric',month:'short'});
-  }
-  return ui.dayAnchor.toLocaleDateString('en-GB', {weekday:'short',day:'numeric',month:'short'});
-}
-
-/* ============================================================
-   LOCAL STORAGE
-   ============================================================ */
+const STORAGE_KEY='cjay_budgets_v1';
+const DRIVE_FOLDER='CjayBudgets';
+const CLIENT_KEY='cjay_gdrive_client_id';
+const MONTHS=['January','February','March','April','May','June','July','August','September','October','November','December'];
+const CUR='₦';
+const CATEGORIES=['Food','Transport','Data & Airtime','School','Cash Out','Fees','Shopping','Health','Subscriptions','Entertainment','Transfer','Income','Other'];
+const CAT_STYLE={
+ 'Food':['fa-utensils','#c96f4a','rgba(201,111,74,.14)'],
+ 'Transport':['fa-car','#2e7dd1','rgba(46,125,209,.13)'],
+ 'Data & Airtime':['fa-mobile-screen','#0e7a5a','rgba(14,122,90,.13)'],
+ 'School':['fa-book','#8b5cf6','rgba(139,92,246,.13)'],
+ 'Cash Out':['fa-money-bill-wave','#e0a526','rgba(224,165,38,.16)'],
+ 'Fees':['fa-receipt','#d3453f','rgba(211,69,63,.12)'],
+ 'Shopping':['fa-bag-shopping','#ec4899','rgba(236,72,153,.12)'],
+ 'Health':['fa-heart-pulse','#d3453f','rgba(211,69,63,.12)'],
+ 'Subscriptions':['fa-repeat','#06b6d4','rgba(6,182,212,.13)'],
+ 'Entertainment':['fa-film','#f97316','rgba(249,115,22,.13)'],
+ 'Transfer':['fa-arrow-right-arrow-left','#6366f1','rgba(99,102,241,.13)'],
+ 'Income':['fa-arrow-down','#2e9e5b','rgba(46,158,91,.13)'],
+ 'Other':['fa-circle-dot','#8a8f9c','rgba(138,143,156,.15)']};
+function catStyle(c){return CAT_STYLE[c]||CAT_STYLE['Other'];}
+let state={entries:[],savings:[],budget:{enabled:false,total:0,envelopes:[]},
+ goal:{enabled:false,label:'',target:0},goals:[],displayName:'',rules:[],subs:{}};
+let settings={lastBudgetSync:null,lastSavingsSync:null,plum:false};
+let ui={tab:'budget',screen:null,year:new Date().getFullYear(),month:new Date().getMonth(),
+ search:'',viewOnly:false,importRows:null,fabOpen:false};
+let tokenClient=null,accessToken=null,gapiReady=false,tokenResolvers=[];
+const $=id=>document.getElementById(id);
+function uid(){return Date.now().toString(36)+Math.random().toString(36).slice(2,8);}
+function todayISO(d){d=d||new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');}
+function esc(s){if(s==null)return '';return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+function fmt(n){const v=Number(n)||0;return (v<0?'-':'')+CUR+Math.abs(v).toLocaleString('en-NG',{maximumFractionDigits:0});}
+function fmtC(n){const v=Number(n)||0;return (v<0?'-':'')+CUR+Math.abs(v).toLocaleString('en-NG',{minimumFractionDigits:0,maximumFractionDigits:2});}
+function parseDate(s){if(!s)return null;const d=new Date(s+'T00:00:00');return isNaN(d)?null:d;}
+function niceDate(iso){const d=parseDate(iso);return d?d.toLocaleDateString('en-GB',{weekday:'short',day:'numeric',month:'short',year:'numeric'}):'—';}
+function shortDate(iso){const d=parseDate(iso);if(!d)return '—';const t=new Date();
+ if(d.toDateString()===t.toDateString())return 'Today';
+ const y=new Date();y.setDate(t.getDate()-1);
+ if(d.toDateString()===y.toDateString())return 'Yesterday';
+ return d.toLocaleDateString('en-GB',{day:'numeric',month:'short'});}
+function titleCase(s){return String(s||'').replace(/\w\S*/g,w=>w.charAt(0).toUpperCase()+w.slice(1));}
 function loadState(){
-  try{
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if(raw){
-      const p = JSON.parse(raw);
-      state.entries = Array.isArray(p.entries) ? p.entries : [];
-      state.savings = Array.isArray(p.savings) ? p.savings : [];
-              // Monthly budget (new)
-      if(p.budget && typeof p.budget === 'object'){
-        state.budget = {
-          enabled: !!p.budget.enabled,
-          total: Number(p.budget.total) || 0,
-          envelopes: Array.isArray(p.budget.envelopes) ? p.budget.envelopes : []
-        };
-      }
-
-      // Savings goal (new)
-      if(p.goal && typeof p.goal === 'object'){
-        state.goal = {
-          enabled: !!p.goal.enabled,
-          label: String(p.goal.label || ''),
-          target: Number(p.goal.target) || 0
-        };
-      }
-      settings.lastBudgetSync  = p.lastBudgetSync  || null;
-      settings.lastSavingsSync = p.lastSavingsSync || null;
-      settings.plum = !!p.plum;
-    }
-  }catch(e){ console.warn('Load failed', e); }
+ try{const raw=localStorage.getItem(STORAGE_KEY);if(!raw)return;const p=JSON.parse(raw);
+  state.entries=Array.isArray(p.entries)?p.entries:[];
+  state.savings=Array.isArray(p.savings)?p.savings:[];
+  if(p.budget)state.budget={enabled:!!p.budget.enabled,total:Number(p.budget.total)||0,envelopes:Array.isArray(p.budget.envelopes)?p.budget.envelopes:[]};
+  if(p.goal)state.goal={enabled:!!p.goal.enabled,label:String(p.goal.label||''),target:Number(p.goal.target)||0};
+  state.goals=Array.isArray(p.goals)?p.goals:[];
+  state.displayName=String(p.displayName||'');
+  state.rules=Array.isArray(p.rules)?p.rules:[];
+  state.subs=(p.subs&&typeof p.subs==='object')?p.subs:{};
+  settings.lastBudgetSync=p.lastBudgetSync||null;settings.lastSavingsSync=p.lastSavingsSync||null;settings.plum=!!p.plum;
+ }catch(e){console.warn('Load failed',e);}
+ /* Migrate legacy single goal into goals list (additive, legacy kept in sync) */
+ if(!state.goals.length&&state.goal.enabled&&state.goal.target>0){
+  state.goals=[{id:'legacy-goal',label:state.goal.label||'Savings Goal',target:state.goal.target,icon:'fa-piggy-bank'}];
+ }
 }
-
 function saveState(){
-  try{
-            localStorage.setItem(STORAGE_KEY, JSON.stringify({
-      entries: state.entries,
-      savings: state.savings,
-      budget: state.budget,
-      goal: state.goal,
-      lastBudgetSync: settings.lastBudgetSync,
-      lastSavingsSync: settings.lastSavingsSync,
-      plum: settings.plum
-    }));
-  }catch(e){ console.warn('Save failed', e); }
+ /* Keep legacy goal mirroring first goal for older-version compatibility */
+ if(state.goals.length){state.goal={enabled:true,label:state.goals[0].label,target:state.goals[0].target};}
+ try{localStorage.setItem(STORAGE_KEY,JSON.stringify({entries:state.entries,savings:state.savings,
+  budget:state.budget,goal:state.goal,goals:state.goals,displayName:state.displayName,
+  rules:state.rules,subs:state.subs,lastBudgetSync:settings.lastBudgetSync,
+  lastSavingsSync:settings.lastSavingsSync,plum:settings.plum}));}catch(e){console.warn('Save failed',e);}
 }
-
-/* ============================================================
-   THEME + TAB
-   ============================================================ */
-function applyTheme(){
-  const isDark = document.body.dataset.theme === 'dark';
-  document.querySelector('#themeBtn i').className = isDark ? 'fas fa-sun' : 'fas fa-moon';
-  document.body.dataset.plum = settings.plum ? 'true' : 'false';
+function monthEntries(y,m){return state.entries.filter(e=>{const d=parseDate(e.date);return d&&d.getFullYear()===y&&d.getMonth()===m;});}
+function sumType(list,type){return list.filter(e=>e.type===type).reduce((s,e)=>s+(Number(e.amount)||0),0);}
+function savingsTotal(){return state.savings.reduce((s,x)=>s+(x.type==='deposit'?1:-1)*(Number(x.amount)||0),0);}
+function goalSaved(goal){
+ const assigned=state.savings.filter(s=>s.goalId===goal.id);
+ let list=assigned;
+ if(!assigned.length&&state.goals.length&&state.goals[0].id===goal.id){
+  list=state.savings.filter(s=>!s.goalId);
+ }
+ return list.reduce((s,x)=>s+(x.type==='deposit'?1:-1)*(Number(x.amount)||0),0);
 }
-
-function toggleTheme(){
-  const isDark = document.body.dataset.theme === 'dark';
-  const next = isDark ? 'light' : 'dark';
-  document.body.dataset.theme = next;
-  try{ localStorage.setItem('cjay_budgets_theme', next); }catch(e){}
-  applyTheme();
+function greetingWord(){const h=new Date().getHours();return h<12?'Good Morning':h<17?'Good Afternoon':'Good Evening';}
+/* ---------- Modal / toast ---------- */
+const overlay=$('modalOverlay'),modal=$('modalContent');
+function openModal(html){modal.innerHTML=html;overlay.classList.add('active');
+ const c=modal.querySelector('.close-x');if(c)c.onclick=closeModal;}
+function closeModal(){overlay.classList.remove('active');modal.innerHTML='';}
+overlay.addEventListener('click',e=>{if(e.target===overlay)closeModal();});
+let toastTimer=null;
+function toast(msg,actionLabel,actionFn){const el=$('toast');el.innerHTML='';
+ const sp=document.createElement('span');sp.textContent=msg;el.appendChild(sp);
+ if(actionLabel&&actionFn){const b=document.createElement('button');b.textContent=actionLabel;
+  b.onclick=()=>{actionFn();el.classList.remove('show');};el.appendChild(b);}
+ el.classList.add('show');clearTimeout(toastTimer);
+ toastTimer=setTimeout(()=>el.classList.remove('show'),3500);}
+/* ---------- Navigation / FAB ---------- */
+function switchTab(tab){ui.tab=tab;ui.screen=null;ui.fabOpen=false;render();window.scrollTo(0,0);}
+function openScreen(name){ui.screen=name;ui.fabOpen=false;render();window.scrollTo(0,0);}
+function goBack(){ui.screen=null;render();window.scrollTo(0,0);}
+function fabOptions(){
+ if(ui.viewOnly||ui.screen)return null;
+ if(ui.tab==='budget')return[
+  ['Add Expense','fa-arrow-up','Food',()=>openEntryModal(null,'Expense')],
+  ['Add Income','fa-arrow-down','Income',()=>openEntryModal(null,'Income')],
+  ['Import Statement','fa-file-import','Transport',()=>openScreen('import')],
+  ['Category Budgets','fa-layer-group','School',()=>openScreen('categories')]];
+ if(ui.tab==='savings')return[
+  ['New Goal','fa-bullseye','Cash Out',()=>openGoalModal(null)],
+  ['Add To Goal','fa-piggy-bank','Income',()=>openAddToGoal()]];
+ return null;
 }
-
-function switchTab(tab){
-  const prev = ui.activeTab;
-  if(prev === tab) return;
-
-  ui.activeTab = tab;
-  document.body.dataset.tab = tab;
-
-  document.querySelectorAll('.tab-btn').forEach(b =>
-    b.classList.toggle('active', b.dataset.tab === tab));
-
-  const budgetEl = document.getElementById('budgetTab');
-  const savingsEl = document.getElementById('savingsTab');
-
-  // Determine slide direction: budget -> savings = from right, savings -> budget = from left
-  const fromRight = prev === 'budget' && tab === 'savings';
-  const dirClass = fromRight ? 'slide-from-right' : 'slide-from-left';
-
-  // Reset animation classes
-  [budgetEl, savingsEl].forEach(el => {
-    el.classList.remove('slide-from-right', 'slide-from-left');
-  });
-
-  budgetEl.classList.toggle('active', tab === 'budget');
-  savingsEl.classList.toggle('active', tab === 'savings');
-
-  // Apply animation to the newly active tab
-  const newActive = tab === 'budget' ? budgetEl : savingsEl;
-  // Force reflow so animation restarts even when the same class toggles
-  void newActive.offsetWidth;
-  newActive.classList.add(dirClass);
-
-  document.getElementById('brandLogo').innerHTML = tab === 'budget'
-    ? '<i class="fas fa-wallet"></i>'
-    : '<i class="fas fa-piggy-bank"></i>';
-
-     // Show tab-specific menu items
-  const goalBtn = document.getElementById('goalBtn');
-  if(goalBtn){
-    goalBtn.classList.toggle('hidden', tab !== 'savings');
-  }
-
-  const budgetBtn = document.getElementById('budgetBtn');
-  if(budgetBtn){
-    budgetBtn.classList.toggle('hidden', tab !== 'budget');
-  }
-
-  updateFab();
-  window.scrollTo({top:0, behavior:'smooth'});
+function renderFab(){
+ const wrap=$('fabWrap'),dial=$('fabDial'),btn=$('fabBtn');
+ const opts=fabOptions();
+ if(!opts){wrap.classList.add('hidden');return;}
+ wrap.classList.remove('hidden');
+ btn.classList.toggle('open',ui.fabOpen);
+ btn.setAttribute('aria-expanded',String(ui.fabOpen));
+ dial.classList.toggle('hidden',!ui.fabOpen);
+ dial.innerHTML=opts.map((o,i)=>{const st=catStyle(o[2]);
+  return `<button data-fab="${i}"><span class="chip-icon" style="background:${st[2]};color:${st[1]}"><i class="fas ${o[1]}"></i></span>${o[0]}</button>`;}).join('');
+ dial.querySelectorAll('[data-fab]').forEach(b=>b.onclick=()=>{ui.fabOpen=false;renderFab();opts[Number(b.dataset.fab)][3]();});
 }
-function updateFab(){
-  const fab = document.getElementById('fabBtn');
-  if(ui.viewOnly){ fab.classList.add('hidden'); return; }
-  fab.classList.remove('hidden');
+/* ---------- Shared row ---------- */
+function entryRow(e){
+ const inc=e.type==='Income';const st=catStyle(inc?'Income':e.category);
+ return `<button class="row" data-entry="${e.id}">
+  <span class="chip-icon" style="background:${st[2]};color:${st[1]}"><i class="fas ${st[0]}"></i></span>
+  <span class="row-main"><span class="row-title">${esc(e.description||e.category||e.type)}</span>
+  <span class="row-sub" style="display:block">${esc(e.category||'Uncategorized')}${e.recurring?' · Recurring':''}</span></span>
+  <span class="row-amt"><span class="val num ${inc?'pos':'neg'}">${inc?'+':'-'}${fmt(e.amount)}</span>
+  <span class="when" style="display:block">${shortDate(e.date)}</span></span></button>`;
 }
-
-/* ============================================================
-   PERIOD FILTERING
-   ============================================================ */
-function entryInPeriod(e){
-  if(!e.date) return false;
-  const d = parseDate(e.date);
-  if(!d) return false;
-
-  if(ui.viewPeriod === 'month'){
-    return d.getFullYear() === ui.year && d.getMonth() === ui.month;
-  }
-  if(ui.viewPeriod === 'week'){
-    const start = startOfWeek(ui.weekAnchor);
-    const end = new Date(start); end.setDate(start.getDate()+6);
-    return d >= start && d <= end;
-  }
-  return e.date === todayISO(ui.dayAnchor);
+function bindEntryRows(root){root.querySelectorAll('[data-entry]').forEach(r=>r.onclick=()=>openEntryDetail(r.dataset.entry));}
+function headerHtml(){
+ const now=new Date();const name=state.displayName||'there';
+ const dateLine=now.toLocaleDateString('en-GB',{weekday:'long',day:'numeric',month:'long'});
+ const dark=document.documentElement.dataset.theme==='dark';
+ return `<div class="greet-row">
+  <div class="avatar">${esc((state.displayName||'C').charAt(0).toUpperCase())}</div>
+  <div><div class="greet-date">${dateLine}</div><div class="greet-name">${greetingWord()}, ${esc(name)}</div></div>
+  <div class="spacer"></div>
+  <button class="icon-btn" id="themeBtn" title="Toggle Theme"><i class="fas ${dark?'fa-sun':'fa-moon'}"></i></button></div>`;
 }
-
-function entriesInPeriod(){
-  return state.entries.filter(entryInPeriod);
+function bindHeader(){const b=$('themeBtn');if(b)b.onclick=()=>{
+ const next=document.documentElement.dataset.theme==='dark'?'light':'dark';
+ document.documentElement.dataset.theme=next;
+ try{localStorage.setItem('cjay_budgets_theme',next);}catch(e){}
+ render();};}
+function subHead(title){return `<div class="sub-head"><button class="icon-btn" id="backBtn"><i class="fas fa-arrow-left"></i></button><h1>${esc(title)}</h1></div>`;}
+function bindBack(){const b=$('backBtn');if(b)b.onclick=goBack;}
+/* ---------- Budget home ---------- */
+function renderBudgetHome(el){
+ const now=new Date();const y=now.getFullYear(),m=now.getMonth();
+ const month=monthEntries(y,m);
+ const moneyIn=sumType(month,'Income'),moneyOut=sumType(month,'Expense');
+ const allIn=sumType(state.entries,'Income'),allOut=sumType(state.entries,'Expense');
+ const balance=allIn-allOut,opening=balance-moneyIn+moneyOut;
+ const daysInMonth=new Date(y,m+1,0).getDate();
+ const daysLeft=daysInMonth-now.getDate()+1;
+ let statusHtml='';
+ if(state.budget.enabled&&state.budget.total>0){
+  const left=state.budget.total-moneyOut;
+  const pct=Math.min(Math.max(moneyOut/state.budget.total*100,0),100);
+  const cls=moneyOut>state.budget.total?'over':pct>=80?'warn':'';
+  const perDay=left>0?Math.floor(left/daysLeft):0;
+  statusHtml=`<div class="card status-card">
+   <div class="status-line"><b>${fmt(Math.abs(left))}</b> ${left>=0?'left':'over'} of <b>${fmt(state.budget.total)}</b> · ${daysLeft} day${daysLeft===1?'':'s'} to go</div>
+   <div class="progress ${cls}"><div style="width:${pct}%"></div></div>
+   <div class="safe-row"><span class="safe-amt num">${fmt(perDay)}</span><span class="safe-lab">Safe To Spend Per Day</span>
+   <span class="safe-sub">${left>=0?'Stay near it and you land on budget.':'You are over budget this month — ease off where you can.'}</span></div></div>`;
+ }else{
+  statusHtml=`<div class="card status-card"><div class="status-line">No Monthly Budget Set Yet</div>
+   <div class="small soft" style="margin:6px 0 4px">Set one and this card will show what is left and your safe-to-spend per day.</div>
+   <button class="btn btn-secondary" id="setBudgetBtn">Set Monthly Budget</button></div>`;
+ }
+ const recent=[...state.entries].sort((a,b)=>(b.date||'').localeCompare(a.date||'')).slice(0,5);
+ el.innerHTML=headerHtml()+`
+  <div class="card">
+   <div class="balance-label">Total Balance</div>
+   <div class="balance-hero num">${fmt(balance)}</div>
+   <div class="balance-grid">
+    <div class="balance-cell"><div class="lab"><span class="dot" style="background:var(--green)"></span>Money In · ${MONTHS[m]}</div><div class="val num">${fmt(moneyIn)}</div></div>
+    <div class="balance-cell"><div class="lab"><span class="dot" style="background:var(--gold)"></span>Money Out · ${MONTHS[m]}</div><div class="val num">${fmt(moneyOut)}</div></div>
+   </div>
+   <div class="opening-line">Opening Balance ${fmt(opening)} + Money In − Money Out = Total Balance</div>
+  </div>
+  <div style="height:12px"></div>${statusHtml}
+  <div class="section-head"><h3>Recent Transactions</h3><button class="link" id="seeAllBtn">See All</button></div>
+  ${recent.length?`<div class="card list-card">${recent.map(entryRow).join('')}</div>`
+   :`<div class="card empty"><div class="es-title">No Entries Yet</div>Tap + to log your first income or expense.</div>`}`;
+ bindHeader();bindEntryRows(el);
+ $('seeAllBtn').onclick=()=>openScreen('allEntries');
+ const sb=$('setBudgetBtn');if(sb)sb.onclick=()=>openScreen('categories');
 }
-
-function filteredEntries(){
-  return entriesInPeriod().filter(e => {
-    if(ui.typeFilter && e.type !== ui.typeFilter) return false;
-    if(ui.categoryFilter && e.category !== ui.categoryFilter) return false;
-    if(ui.search){
-      const hay = ((e.description||'') + ' ' + (e.category||'')).toLowerCase();
-      if(!hay.includes(ui.search.toLowerCase())) return false;
-    }
-    return true;
-  });
+/* ---------- All entries ---------- */
+function renderAllEntries(el){
+ const list=[...monthEntries(ui.year,ui.month)]
+  .filter(e=>!ui.search||((e.description||'')+' '+(e.category||'')).toLowerCase().includes(ui.search.toLowerCase()))
+  .sort((a,b)=>(b.date||'').localeCompare(a.date||''));
+ const inc=sumType(list,'Income'),out=sumType(list,'Expense');
+ el.innerHTML=subHead('Transactions')+`
+  <div class="period-row"><button class="icon-btn" id="prevM"><i class="fas fa-chevron-left"></i></button>
+   <h2>${MONTHS[ui.month]} ${ui.year}</h2>
+   <button class="icon-btn" id="nextM"><i class="fas fa-chevron-right"></i></button></div>
+  <div class="tiles" style="margin-bottom:12px">
+   <div class="tile tint-blue"><div class="lab">Money In</div><div class="val num">${fmt(inc)}</div></div>
+   <div class="tile tint-gold"><div class="lab">Money Out</div><div class="val num">${fmt(out)}</div></div>
+  </div>
+  <div class="search-box"><i class="fas fa-magnifying-glass"></i><input id="searchInput" placeholder="Search Description Or Category" value="${esc(ui.search)}"></div>
+  ${list.length?`<div class="card list-card">${list.map(entryRow).join('')}</div>`
+   :`<div class="card empty"><div class="es-title">Nothing Here</div>No entries match this month${ui.search?' and search':''}.</div>`}
+  <button class="btn btn-secondary" id="addEntryBtn"><i class="fas fa-plus"></i> Add Entry</button>`;
+ bindBack();bindEntryRows(el);
+ $('prevM').onclick=()=>{ui.month--;if(ui.month<0){ui.month=11;ui.year--;}render();};
+ $('nextM').onclick=()=>{ui.month++;if(ui.month>11){ui.month=0;ui.year++;}render();};
+ $('searchInput').oninput=e=>{ui.search=e.target.value;const v=e.target.value;render();
+  const inp=$('searchInput');inp.focus();inp.setSelectionRange(v.length,v.length);};
+ $('addEntryBtn').onclick=()=>openEntryModal(null,'Expense');
 }
-
-function filteredSavings(){
-  return state.savings.filter(s => {
-    if(ui.savingsTypeFilter && s.type !== ui.savingsTypeFilter) return false;
-    if(ui.search){
-      const hay = ((s.note||'') + ' ' + (s.type||'')).toLowerCase();
-      if(!hay.includes(ui.search.toLowerCase())) return false;
-    }
-    return true;
-  });
+/* ---------- Category budgets ---------- */
+function renderCategories(el){
+ const now=new Date();const month=monthEntries(now.getFullYear(),now.getMonth());
+ const byCat={};month.filter(e=>e.type==='Expense').forEach(e=>{const k=e.category||'Uncategorized';byCat[k]=(byCat[k]||0)+Number(e.amount||0);});
+ const envs=state.budget.envelopes;
+ const rows=envs.map((env,i)=>{
+  const spent=byCat[env.category]||0,total=Number(env.amount)||0;
+  const pct=total?Math.min(spent/total*100,100):0;const st=catStyle(env.category);
+  const cls=spent>total?'over':pct>=80?'warn':'';
+  return `<div class="bar-row"><div class="bar-label"><span><span class="dot" style="background:${st[1]};display:inline-block;margin-right:7px"></span>${esc(env.category)}</span>
+   <span class="num">${fmt(spent)} / ${fmt(total)}</span></div>
+   <div class="bar-track"><div class="bar-fill" style="width:${pct}%;background:${cls==='over'?'var(--red)':cls==='warn'?'var(--gold)':st[1]}"></div></div></div>`;}).join('');
+ const unbudgeted=Object.entries(byCat).filter(([c])=>!envs.some(e=>e.category===c)).sort((a,b)=>b[1]-a[1]);
+ el.innerHTML=subHead('Category Budgets')+`
+  <div class="card">
+   <div class="balance-label">Total Monthly Budget</div>
+   <div class="balance-hero num" style="font-size:30px">${state.budget.enabled?fmt(state.budget.total):'Not Set'}</div>
+   <button class="btn btn-secondary" id="editBudgetBtn"><i class="fas fa-pen"></i> Edit Budget &amp; Envelopes</button>
+  </div>
+  <div class="section-head"><h3>Envelopes · ${MONTHS[now.getMonth()]}</h3></div>
+  ${rows?`<div class="card">${rows}</div>`:`<div class="card empty"><div class="es-title">No Envelopes Yet</div>Add category envelopes to cap Food, Transport, Data and more.</div>`}
+  ${unbudgeted.length?`<div class="section-head"><h3>Spent Without An Envelope</h3></div>
+   <div class="card list-card">${unbudgeted.map(([c,a])=>{const st=catStyle(c);
+    return `<div class="row"><span class="chip-icon" style="background:${st[2]};color:${st[1]}"><i class="fas ${st[0]}"></i></span>
+     <span class="row-main"><span class="row-title">${esc(c)}</span></span>
+     <span class="row-amt"><span class="val num">${fmt(a)}</span></span></div>`;}).join('')}</div>`:''}`;
+ bindBack();$('editBudgetBtn').onclick=openBudgetModal;
 }
-
-/* ============================================================
-   RENDER — BUDGET
-   ============================================================ */
-function renderBudget(){
-   document.getElementById('periodLabel').innerHTML =
-    esc(periodLabelText().toUpperCase()) + ' <i class="fas fa-chevron-down"></i>';
-
-  const period = entriesInPeriod();
-  const income  = period.filter(e=>e.type==='Income').reduce((s,e)=>s+(Number(e.amount)||0),0);
-  const expense = period.filter(e=>e.type==='Expense').reduce((s,e)=>s+(Number(e.amount)||0),0);
-  const net     = income - expense;
-
-  document.getElementById('sumIncome').textContent  = fmtNaira(income);
-  document.getElementById('sumExpense').textContent = fmtNaira(expense);
-  document.getElementById('sumNet').textContent     = fmtNaira(net);
-
-  // Subtitle labels depend on view period
-  const periodWord = ui.viewPeriod === 'month' ? 'this month'
-    : ui.viewPeriod === 'week' ? 'this week' : 'today';
-  document.getElementById('subIncome').textContent  = periodWord;
-  document.getElementById('subExpense').textContent = periodWord;
-  const subNet = document.getElementById('subNet');
-  if(net > 0) subNet.textContent = 'surplus';
-  else if(net < 0) subNet.textContent = 'deficit';
-  else subNet.textContent = 'balanced';
-
-  // Net card color flips to red if negative
-  document.getElementById('sumNetCard').classList.toggle('negative', net < 0);
-
-    renderWeeklySnapshot();
-  renderEntryList();
-  renderBudgetTracker();
+function openBudgetModal(){
+ openModal(`<div class="modal-header"><h2>Monthly Budget</h2><button class="close-x">&times;</button></div>
+  <div class="form-group"><label>Total Monthly Budget</label>
+   <div class="amount-wrap"><span>${CUR}</span><input type="number" id="bTotal" inputmode="decimal" placeholder="0" value="${state.budget.total||''}"></div></div>
+  <div class="form-group"><label>Category Envelopes</label><div id="envList"></div>
+   <button type="button" class="btn btn-secondary" id="addEnvBtn"><i class="fas fa-plus"></i> Add Envelope</button></div>
+  <button class="btn btn-primary" id="saveBudgetBtn">Save Budget</button>`);
+ let envs=state.budget.envelopes.map(e=>({...e}));
+ function drawEnvs(){
+  $('envList').innerHTML=envs.map((e,i)=>`<div style="display:grid;grid-template-columns:1fr 110px 36px;gap:8px;margin-bottom:8px">
+   <input data-env-cat="${i}" list="catListB" placeholder="Category" value="${esc(e.category)}" style="background:var(--card2);border:1px solid var(--line);border-radius:11px;padding:10px">
+   <input data-env-amt="${i}" type="number" inputmode="decimal" placeholder="0" value="${e.amount||''}" style="background:var(--card2);border:1px solid var(--line);border-radius:11px;padding:10px">
+   <button data-env-del="${i}" class="icon-btn" style="width:36px;height:42px"><i class="fas fa-trash"></i></button></div>`).join('')
+   +`<datalist id="catListB">${CATEGORIES.map(c=>`<option value="${c}">`).join('')}</datalist>`;
+  modal.querySelectorAll('[data-env-cat]').forEach(inp=>inp.oninput=()=>envs[Number(inp.dataset.envCat)].category=inp.value);
+  modal.querySelectorAll('[data-env-amt]').forEach(inp=>inp.oninput=()=>envs[Number(inp.dataset.envAmt)].amount=Number(inp.value)||0);
+  modal.querySelectorAll('[data-env-del]').forEach(b=>b.onclick=()=>{envs.splice(Number(b.dataset.envDel),1);drawEnvs();});
+ }
+ drawEnvs();
+ $('addEnvBtn').onclick=()=>{envs.push({category:'',amount:0});drawEnvs();};
+ $('saveBudgetBtn').onclick=()=>{
+  const total=Number($('bTotal').value)||0;
+  state.budget={enabled:total>0,total,envelopes:envs.filter(e=>e.category.trim()&&e.amount>0)
+   .map(e=>({category:e.category.trim(),amount:e.amount}))};
+  saveState();closeModal();render();toast('Budget Saved');};
 }
-
-/* ============================================================
-   WEEKLY SPENDING SNAPSHOT
-   ============================================================ */
-function renderWeeklySnapshot(){
-  const card = document.getElementById('weeklySnapshotCard');
-  const content = document.getElementById('weeklySnapshotContent');
-  if(!card || !content) return;
-
-  // Helper — get expenses for a date range
-  const expensesInRange = (from, to) => state.entries.filter(e => {
-    if(e.type !== 'Expense') return false;
-    const d = parseDate(e.date);
-    return d && d >= from && d <= to;
-  });
-
-  // Current week (Mon–Sun)
-  const now = new Date();
-  const dayOfWeek = now.getDay();              // 0=Sun, 1=Mon, ...
-  const daysFromMon = (dayOfWeek + 6) % 7;     // 0 if Mon, 6 if Sun
-  const weekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysFromMon);
-  const weekEnd = new Date(weekStart); weekEnd.setDate(weekStart.getDate() + 6); weekEnd.setHours(23, 59, 59);
-
-  // Last week
-  const lastWeekStart = new Date(weekStart); lastWeekStart.setDate(weekStart.getDate() - 7);
-  const lastWeekEnd = new Date(lastWeekStart); lastWeekEnd.setDate(lastWeekStart.getDate() + 6); lastWeekEnd.setHours(23, 59, 59);
-
-  const thisWeekExpenses = expensesInRange(weekStart, weekEnd);
-  const lastWeekExpenses = expensesInRange(lastWeekStart, lastWeekEnd);
-
-  const thisWeekTotal = thisWeekExpenses.reduce((s, e) => s + (Number(e.amount) || 0), 0);
-  const lastWeekTotal = lastWeekExpenses.reduce((s, e) => s + (Number(e.amount) || 0), 0);
-
-  // Hide entirely if nothing to show
-  if(thisWeekTotal === 0 && lastWeekTotal === 0){
-    card.classList.add('hidden');
-    return;
-  }
-  card.classList.remove('hidden');
-
-  // Empty-ish state: no spending this week yet
-  if(thisWeekTotal === 0){
-    content.innerHTML = `
-      <div class="ws-empty">No spending yet this week.</div>
-      ${lastWeekTotal > 0 ? `<div class="ws-highest" style="margin-top:8px;margin-bottom:0">Last week: <strong>${fmtNaira(lastWeekTotal)}</strong></div>` : ''}
-    `;
-    return;
-  }
-
-  // Category info
-  const totals = {};
-  thisWeekExpenses.forEach(e => {
-    const k = (e.category || 'Uncategorized').trim();
-    totals[k] = (totals[k] || 0) + (Number(e.amount) || 0);
-  });
-  const sorted = Object.entries(totals).sort((a,b)=>b[1]-a[1]);
-  const catCount = sorted.length;
-  const topCat = sorted[0];
-
-  // Comparison
-  let compareHtml = '';
-  if(lastWeekTotal > 0){
-    const diff = thisWeekTotal - lastWeekTotal;
-    const pct = Math.round((Math.abs(diff) / lastWeekTotal) * 100);
-    const barWidth = Math.min((thisWeekTotal / lastWeekTotal) * 100, 100);
-    const isUp = diff > 0;
-    const cls = isUp ? 'up' : 'down';
-    const arrow = isUp ? '↑' : '↓';
-    const word = isUp ? 'higher' : 'lower';
-
-    compareHtml = `
-      <div class="ws-compare-bar">
-        <div class="ws-compare-fill ${cls}" style="width:${barWidth}%"></div>
-      </div>
-      <div class="ws-compare-text ${cls}">
-        ${arrow} <strong>${pct}%</strong> ${word} than last week
-      </div>
-    `;
-  }
-
-  content.innerHTML = `
-    <div class="ws-total">${fmtNaira(thisWeekTotal)}<small>${catCount} categor${catCount===1?'y':'ies'}</small></div>
-    <div class="ws-highest">Highest: <strong>${esc(topCat[0])} ${fmtNaira(topCat[1])}</strong></div>
-    ${compareHtml}
-  `;
+/* ---------- Savings ---------- */
+function milestoneFor(goal,saved){
+ if(!goal.target)return '';
+ if(saved>=goal.target)return `Goal Reached — ${esc(goal.label)} is fully funded.`;
+ const pct=saved/goal.target*100;
+ const next=[25,50,75,100].find(p=>pct<p)||100;
+ const need=Math.ceil(goal.target*next/100-saved);
+ return `${fmt(need)} to ${next}% — ${esc(goal.label)}`;
 }
-/* ============================================================
-   MONTHLY BUDGET TRACKER
-   ============================================================ */
-
-// Palette used for envelope dots (matches spend chart)
-const ENV_COLORS = ['#2e7dd1','#0e7a5a','#e0a526','#d3453f','#8b5cf6',
-                    '#06b6d4','#f97316','#ec4899','#84cc16','#6366f1'];
-
-// Get all expenses in the current period, grouped by category
-function expensesByCategoryInPeriod(){
-  const period = entriesInPeriod().filter(e => e.type === 'Expense');
-  const totals = {};
-  period.forEach(e => {
-    const k = (e.category || 'Uncategorized').trim();
-    totals[k] = (totals[k] || 0) + (Number(e.amount) || 0);
-  });
-  return totals;
+function renderSavings(el){
+ const total=savingsTotal();const now=new Date();
+ const monthNet=state.savings.filter(s=>{const d=parseDate(s.date);return d&&d.getFullYear()===now.getFullYear()&&d.getMonth()===now.getMonth();})
+  .reduce((s,x)=>s+(x.type==='deposit'?1:-1)*Number(x.amount||0),0);
+ let best=null;
+ state.goals.forEach(g=>{const saved=goalSaved(g);if(g.target>saved){const pct=saved/g.target;
+  if(!best||pct>best.pct)best={g,saved,pct};}});
+ const goalCards=state.goals.map(g=>{
+  const saved=goalSaved(g);const pct=g.target?Math.min(Math.max(saved/g.target*100,0),100):0;
+  const toGo=Math.max(g.target-saved,0);
+  return `<button class="card goal-card" data-goal="${g.id}">
+   <div class="goal-top"><span class="chip-icon" style="background:var(--terra-soft);color:var(--terra)"><i class="fas ${esc(g.icon||'fa-piggy-bank')}"></i></span>
+    <span><span class="row-title" style="display:block">${esc(g.label)}</span>
+    <span class="row-sub">${esc(g.note||'Savings Goal')}</span></span>
+    <span class="goal-pct">${Math.round(pct)}%</span></div>
+   <div class="progress"><div style="width:${pct}%;background:var(--terra)"></div></div>
+   <div class="goal-nums"><span><b>${fmt(saved)}</b> Saved</span><span>${fmt(toGo)} To Go · ${fmt(g.target)}</span></div>
+  </button>`;}).join('');
+ const ledger=[...state.savings].sort((a,b)=>(b.date||'').localeCompare(a.date||'')).slice(0,8);
+ el.innerHTML=headerHtml()+`
+  <div class="card"><div class="balance-label">Total Saved</div>
+   <div class="balance-hero num">${fmt(total)}</div>
+   <div class="small soft">Across ${state.goals.length} Goal${state.goals.length===1?'':'s'} · ${monthNet>=0?'+':''}${fmt(monthNet)} This Month</div></div>
+  <div style="height:12px"></div>
+  <div class="tiles">
+   <div class="tile tint-terra"><div class="lab">Saved In ${MONTHS[now.getMonth()]}</div><div class="val num">${fmt(monthNet)}</div></div>
+   <div class="tile tint-gold"><div class="lab">Next Milestone</div><div style="font-weight:800;margin-top:5px">${best?milestoneFor(best.g,best.saved):'—'}</div></div>
+  </div>
+  <div class="section-head"><h3>Savings Goals</h3><button class="link" id="newGoalBtn">New Goal</button></div>
+  ${goalCards||`<div class="card empty"><div class="es-title">No Goals Yet</div>Create your first goal — emergency fund, new laptop, anything.</div>`}
+  <div class="section-head"><h3>Recent Activity</h3></div>
+  ${ledger.length?`<div class="card list-card">${ledger.map(s=>{
+    const dep=s.type==='deposit';const g=state.goals.find(x=>x.id===s.goalId);
+    return `<button class="row" data-ledger="${s.id}">
+     <span class="chip-icon" style="background:${dep?'var(--green-soft)':'var(--red-soft)'};color:${dep?'var(--green)':'var(--red)'}"><i class="fas fa-arrow-${dep?'down':'up'}"></i></span>
+     <span class="row-main"><span class="row-title">${esc(s.note||(dep?'Deposit':'Withdrawal'))}</span>
+     <span class="row-sub" style="display:block">${shortDate(s.date)}${g?' · '+esc(g.label):''}${s.tag?' · '+esc(s.tag):''}</span></span>
+     <span class="row-amt"><span class="val num ${dep?'pos':''}">${dep?'+':'-'}${fmt(s.amount)}</span></span></button>`;}).join('')}</div>`
+   :`<div class="card empty"><div class="es-title">No Savings Activity Yet</div>Your deposits and withdrawals will show here.</div>`}
+  <button class="btn btn-secondary" id="withdrawBtn"><i class="fas fa-minus"></i> Record Withdrawal</button>`;
+ bindHeader();
+ el.querySelectorAll('[data-goal]').forEach(c=>c.onclick=()=>openGoalAddModal(c.dataset.goal));
+ el.querySelectorAll('[data-ledger]').forEach(r=>r.onclick=()=>openLedgerDetail(r.dataset.ledger));
+ $('newGoalBtn').onclick=()=>openGoalModal(null);
+ $('withdrawBtn').onclick=()=>openSavingsModal('withdrawal',null);
 }
-
-// Get total expenses in the current period
-function totalExpensesInPeriod(){
-  return entriesInPeriod()
-    .filter(e => e.type === 'Expense')
-    .reduce((s, e) => s + (Number(e.amount) || 0), 0);
+function openGoalAddModal(goalId){
+ const g=state.goals.find(x=>x.id===goalId);if(!g)return;
+ const saved=goalSaved(g);const pct=g.target?Math.round(saved/g.target*100):0;
+ openModal(`<div class="modal-header"><h2>${esc(g.label)}</h2><button class="close-x">&times;</button></div>
+  <div class="small soft" style="margin-bottom:6px">${fmt(saved)} Saved Of ${fmt(g.target)} · ${pct}%</div>
+  <div class="progress"><div style="width:${Math.min(pct,100)}%;background:var(--terra)"></div></div>
+  <div class="quick-row">${[1000,5000,10000,20000].map(a=>`<button data-quick="${a}">+${CUR}${a/1000}k</button>`).join('')}</div>
+  <div class="form-group"><label>Exact Amount</label>
+   <div class="amount-wrap"><span>${CUR}</span><input type="number" id="gAmount" inputmode="decimal" placeholder="0"></div></div>
+  <button class="btn btn-primary" id="gAddBtn">Add To Goal</button>
+  <button class="btn btn-secondary" id="gEditBtn"><i class="fas fa-pen"></i> Edit Goal</button>`);
+ modal.querySelectorAll('[data-quick]').forEach(b=>b.onclick=()=>{$('gAmount').value=b.dataset.quick;});
+ $('gAddBtn').onclick=()=>{
+  const amt=Number($('gAmount').value)||0;if(amt<=0){toast('Enter An Amount');return;}
+  state.savings.unshift({id:uid(),date:todayISO(),type:'deposit',amount:amt,note:g.label,goalId:g.id});
+  saveState();closeModal();render();toast(fmt(amt)+' Added To '+g.label);};
+ $('gEditBtn').onclick=()=>openGoalModal(g);
 }
-
-function renderBudgetTracker(){
-  const card = document.getElementById('budgetTrackerCard');
-  const content = document.getElementById('budgetTrackerContent');
-  if(!card || !content) return;
-
-  // Hide if budget is disabled
-    if(!state.budget.enabled || state.budget.total <= 0){
-    card.classList.add('hidden');
-    return;
-  }
-  card.classList.remove('hidden');
-
-  // Apply collapse state
-  card.classList.toggle('collapsed', ui.budgetCollapsed);
-  const collapseBtn = document.getElementById('budgetCollapseBtn');
-  if(collapseBtn){
-    collapseBtn.setAttribute('aria-expanded', String(!ui.budgetCollapsed));
-  }
-
-  // Overall progress
-  const spent = totalExpensesInPeriod();
-  const total = state.budget.total;
-  const remaining = total - spent;
-  const pctRaw = (spent / total) * 100;
-  const pct = Math.min(Math.round(pctRaw), 999);
-  const barWidth = Math.min(pctRaw, 100);
-
-  // Color state for the overall bar
-  let stateClass = '';
-  if(spent > total) stateClass = 'over';
-  else if(pctRaw >= 90) stateClass = 'over';
-  else if(pctRaw >= 70) stateClass = 'warn';
-
-  const remainingLabel = remaining >= 0
-    ? `<strong>${fmtNaira(remaining)}</strong> remaining`
-    : `<strong>${fmtNaira(Math.abs(remaining))}</strong> over budget`;
-
-  let html = `
-    <div class="budget-overall">
-      <div class="budget-overall-top">
-        <div class="budget-overall-spent">
-          ${fmtNaira(spent)}<small>of ${fmtNaira(total)}</small>
-        </div>
-        <div class="budget-overall-pct ${stateClass}">${pct}%</div>
-      </div>
-      <div class="budget-bar">
-        <div class="budget-bar-fill ${stateClass}" style="width:${barWidth}%"></div>
-      </div>
-      <div class="budget-remaining ${stateClass === 'over' ? 'over' : ''}">
-        ${remainingLabel}
-      </div>
-    </div>
-  `;
-
-  // Envelopes
-  if(state.budget.envelopes.length > 0){
-    const byCat = expensesByCategoryInPeriod();
-
-    const envelopeRows = state.budget.envelopes.map((env, i) => {
-      const envSpent = byCat[env.category] || 0;
-      const envTotal = Number(env.amount) || 0;
-      if(envTotal <= 0) return '';
-
-      const envPctRaw = (envSpent / envTotal) * 100;
-      const envBarWidth = Math.min(envPctRaw, 100);
-
-      let envState = '';
-      if(envSpent > envTotal) envState = 'over';
-      else if(envPctRaw >= 90) envState = 'over';
-      else if(envPctRaw >= 70) envState = 'warn';
-
-      const color = ENV_COLORS[i % ENV_COLORS.length];
-      const overBadge = envSpent > envTotal
-        ? `<i class="fas fa-exclamation-triangle envelope-warn over" title="Over budget"></i>`
-        : (envPctRaw >= 90 ? `<i class="fas fa-exclamation-triangle envelope-warn" title="Almost at limit"></i>` : '');
-
-      return `
-        <div class="envelope-row">
-          <div class="envelope-top">
-            <span class="envelope-dot" style="background:${color}"></span>
-            <span class="envelope-name">${esc(env.category)}</span>
-            ${overBadge}
-            <span class="envelope-amount">${fmtNaira(envSpent)} / ${fmtNaira(envTotal)}</span>
-          </div>
-          <div class="envelope-bar">
-            <div class="envelope-bar-fill ${envState}" style="width:${envBarWidth}%;background:${envState ? (envState === 'over' ? 'var(--red)' : 'var(--gold)') : color}"></div>
-          </div>
-        </div>
-      `;
-    }).filter(Boolean).join('');
-
-    if(envelopeRows){
-      html += `<div class="budget-envelopes">${envelopeRows}</div>`;
-    }
-  }
-
-    content.innerHTML = html;
-
-  // Re-bind gear icon every render (so it never goes stale)
-  const gear = document.getElementById('budgetEditBtn');
-  if(gear){
-    gear.onclick = openBudgetSettingsModal;
-  }
+function openAddToGoal(){
+ if(!state.goals.length){openGoalModal(null);return;}
+ if(state.goals.length===1){openGoalAddModal(state.goals[0].id);return;}
+ openModal(`<div class="modal-header"><h2>Add To Goal</h2><button class="close-x">&times;</button></div>
+  ${state.goals.map(g=>`<button class="row" data-pick-goal="${g.id}">
+   <span class="chip-icon" style="background:var(--terra-soft);color:var(--terra)"><i class="fas ${esc(g.icon||'fa-piggy-bank')}"></i></span>
+   <span class="row-main"><span class="row-title">${esc(g.label)}</span></span>
+   <span class="row-amt"><span class="val num">${fmt(goalSaved(g))}</span></span></button>`).join('')}`);
+ modal.querySelectorAll('[data-pick-goal]').forEach(b=>b.onclick=()=>openGoalAddModal(b.dataset.pickGoal));
 }
-function renderEntryList(){
-  const list = document.getElementById('entryList');
-  const empty = document.getElementById('entriesEmpty');
-  const all = filteredEntries().sort((a,b)=>(b.date||'').localeCompare(a.date||''));
-  const items = all.slice(0, ui.visibleBudgetLimit);
-
-  if(!all.length){
-    list.innerHTML = '';
-    empty.classList.remove('hidden');
-    return;
-  }
-  empty.classList.add('hidden');
-
-  list.innerHTML = items.map(e => {
-    const isIncome = e.type === 'Income';
-    return `<div class="entry-row ${isIncome?'income':'expense'}" data-id="${e.id}">
-      <div class="er-icon"><i class="fas fa-${isIncome?'arrow-down':'arrow-up'}"></i></div>
-      <div class="er-main">
-        <div class="er-desc">${esc(e.description || (isIncome?'Income':'Expense'))}</div>
-        <div class="er-cat">
-          ${esc(e.category || 'Uncategorized')}
-          ${e.recurring ? '<span class="recur-dot"></span>Recurring' : ''}
-        </div>
-      </div>
-      <div class="er-amt num">${isIncome?'+':'-'}${fmtNaira(e.amount)}</div>
-    </div>`;
-  }).join('');
-
-  if(all.length > ui.visibleBudgetLimit){
-    const btn = document.createElement('button');
-    btn.className = 'show-more-btn';
-    btn.textContent = `Show more (${all.length - ui.visibleBudgetLimit} remaining)`;
-    btn.onclick = () => { ui.visibleBudgetLimit += 8; renderEntryList(); };
-    list.appendChild(btn);
-  }
-
-  list.querySelectorAll('.entry-row').forEach(row => {
-    row.onclick = () => openEntryDetail(row.dataset.id);
-  });
+function openGoalModal(goal){
+ const g=goal||{id:uid(),label:'',target:'',note:'',icon:'fa-piggy-bank'};
+ const icons=['fa-piggy-bank','fa-shield-halved','fa-laptop','fa-book','fa-plane','fa-car','fa-house','fa-graduation-cap'];
+ openModal(`<div class="modal-header"><h2>${goal?'Edit Goal':'New Goal'}</h2><button class="close-x">&times;</button></div>
+  <div class="form-group"><label>Goal Name</label><input id="goalLabel" placeholder="E.g. Emergency Fund" maxlength="40" value="${esc(g.label)}"></div>
+  <div class="form-group"><label>Note (Optional)</label><input id="goalNote" placeholder="E.g. Three Months Of Breathing Room" maxlength="60" value="${esc(g.note||'')}"></div>
+  <div class="form-group"><label>Target Amount</label>
+   <div class="amount-wrap"><span>${CUR}</span><input type="number" id="goalTarget" inputmode="decimal" placeholder="0" value="${g.target||''}"></div></div>
+  <div class="form-group"><label>Icon</label><div class="chip-row" id="goalIcons">
+   ${icons.map(ic=>`<button type="button" class="chip ${g.icon===ic?'active':''}" data-icon="${ic}"><i class="fas ${ic}"></i></button>`).join('')}</div></div>
+  <button class="btn btn-primary" id="saveGoalBtn">${goal?'Save Goal':'Create Goal'}</button>
+  ${goal?'<button class="btn btn-danger" id="deleteGoalBtn">Delete Goal</button>':''}`);
+ let icon=g.icon||'fa-piggy-bank';
+ modal.querySelectorAll('[data-icon]').forEach(b=>b.onclick=()=>{icon=b.dataset.icon;
+  modal.querySelectorAll('[data-icon]').forEach(x=>x.classList.toggle('active',x===b));});
+ $('saveGoalBtn').onclick=()=>{
+  const label=$('goalLabel').value.trim(),target=Number($('goalTarget').value)||0;
+  if(!label||target<=0){toast('Add A Name And Target');return;}
+  const data={id:g.id,label,target,note:$('goalNote').value.trim(),icon};
+  const i=state.goals.findIndex(x=>x.id===g.id);
+  if(i>=0)state.goals[i]=data;else state.goals.push(data);
+  saveState();closeModal();render();toast('Goal Saved');};
+ const del=$('deleteGoalBtn');
+ if(del)del.onclick=()=>{if(!confirm('Delete this goal? Saved money stays in your ledger.'))return;
+  state.goals=state.goals.filter(x=>x.id!==g.id);saveState();closeModal();render();toast('Goal Deleted');};
 }
-
-/* ============================================================
-   RENDER — SAVINGS
-   ============================================================ */
-function renderSavings(){
-  const totalDeposit = state.savings
-    .filter(s => s.type === 'deposit')
-    .reduce((sum, s) => sum + (Number(s.amount)||0), 0);
-  const totalWithdraw = state.savings
-    .filter(s => s.type === 'withdrawal')
-    .reduce((sum, s) => sum + (Number(s.amount)||0), 0);
-  const total = totalDeposit - totalWithdraw;
-
-  document.getElementById('savingsTotal').textContent = fmtNaira(total);
-
-  const sub = document.getElementById('savingsSub');
-  if(!state.savings.length){
-    sub.textContent = '— no activity yet';
-    sub.className = 'sh-sub';
-  } else {
-    const net = totalDeposit - totalWithdraw;
-    sub.textContent = (net >= 0 ? '↑ ' : '↓ ') + fmtNaira(Math.abs(net)) + ' net activity';
-    sub.className = 'sh-sub ' + (net >= 0 ? 'up' : 'down');
-  }
-
-  renderSavingsSummary();
-  renderGoalCard();
-  renderLedger();
+function openSavingsModal(type,goalId){
+ const dep=type==='deposit';let tag=null;
+ openModal(`<div class="modal-header"><h2>${dep?'Add Deposit':'Record Withdrawal'}</h2><button class="close-x">&times;</button></div>
+  <div class="form-group"><label>Amount</label>
+   <div class="amount-wrap"><span>${CUR}</span><input type="number" id="sAmount" inputmode="decimal" placeholder="0"></div></div>
+  ${dep?`<div class="quick-row">${[1000,5000,10000,20000].map(a=>`<button data-quick="${a}">${CUR}${a/1000}k</button>`).join('')}</div>`:''}
+  <div class="form-group"><label>Note (Optional)</label><input id="sNote" maxlength="120" placeholder="${dep?'E.g. Monthly Savings':'What Did You Use It For?'}"></div>
+  ${!dep?`<div class="form-group"><label>Reason (Optional)</label><div class="chip-row" id="tagRow">
+   ${['Emergency','Planned','Temptation','Other'].map(t=>`<button type="button" class="chip" data-tag="${t}">${t}</button>`).join('')}</div></div>`:''}
+  <div class="form-group"><label>Date</label><input type="date" id="sDate" value="${todayISO()}"></div>
+  <button class="btn btn-primary" id="sSaveBtn">${dep?'Add Deposit':'Record Withdrawal'}</button>`);
+ modal.querySelectorAll('[data-quick]').forEach(b=>b.onclick=()=>{$('sAmount').value=b.dataset.quick;});
+ modal.querySelectorAll('[data-tag]').forEach(b=>b.onclick=()=>{tag=tag===b.dataset.tag?null:b.dataset.tag;
+  modal.querySelectorAll('[data-tag]').forEach(x=>x.classList.toggle('active',x.dataset.tag===tag));});
+ $('sSaveBtn').onclick=()=>{
+  const amt=Number($('sAmount').value)||0;if(amt<=0){toast('Enter An Amount');return;}
+  const data={id:uid(),date:$('sDate').value||todayISO(),type,amount:amt,note:$('sNote').value.trim()};
+  if(goalId)data.goalId=goalId;if(!dep&&tag)data.tag=tag;
+  state.savings.unshift(data);saveState();closeModal();render();
+  toast(dep?'Deposit Added':'Withdrawal Recorded');};
 }
-
-/* ============================================================
-   SAVINGS SUMMARY (weekly / monthly momentum)
-   ============================================================ */
-function renderSavingsSummary(){
-  const el = document.getElementById('savingsSummary');
-  if(!el) return;
-
-  if(!state.savings.length){
-    el.classList.add('hidden');
-    return;
-  }
-
-  const now = new Date();
-  const thisMonthStart = new Date(now.getFullYear(), now.getMonth(), 1);
-  const lastMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1);
-  const lastMonthEnd = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59);
-
-  const sumNet = (from, to) => state.savings
-    .filter(s => {
-      const d = parseDate(s.date);
-      return d && d >= from && d <= to;
-    })
-    .reduce((sum, s) => sum + (s.type === 'deposit' ? 1 : -1) * (Number(s.amount) || 0), 0);
-
-  const thisMonth = sumNet(thisMonthStart, now);
-  const lastMonth = sumNet(lastMonthStart, lastMonthEnd);
-
-  let text = '';
-  let iconClass = 'fas fa-chart-line';
-
-  if(lastMonth === 0 && thisMonth === 0){
-    el.classList.add('hidden');
-    return;
-  }
-
-  if(lastMonth === 0){
-    text = `You've saved <strong>${fmtNaira(thisMonth)}</strong> this month`;
-    iconClass = 'fas fa-seedling';
-  } else {
-    const change = lastMonth > 0
-      ? Math.round(((thisMonth - lastMonth) / lastMonth) * 100)
-      : 0;
-    const sign = change >= 0 ? '+' : '';
-    const cls = change >= 0 ? 'up' : 'down';
-    const arrow = change >= 0 ? '↑' : '↓';
-    text = `You saved <strong>${fmtNaira(thisMonth)}</strong> this month · <span class="${cls}">${arrow} ${sign}${change}%</span> vs last month`;
-    iconClass = change >= 0 ? 'fas fa-arrow-trend-up' : 'fas fa-arrow-trend-down';
-  }
-
-  el.innerHTML = `<i class="${iconClass}"></i><span>${text}</span>`;
-  el.classList.remove('hidden');
-}
-
-/* ============================================================
-   SAVINGS GOAL CARD
-   ============================================================ */
-function renderGoalCard(){
-  const card = document.getElementById('goalCard');
-  const content = document.getElementById('goalContent');
-  if(!card || !content) return;
-
-  if(!state.goal.enabled || state.goal.target <= 0){
-    card.classList.add('hidden');
-    return;
-  }
-  card.classList.remove('hidden');
-
-  const totalDeposit = state.savings
-    .filter(s => s.type === 'deposit')
-    .reduce((sum, s) => sum + (Number(s.amount)||0), 0);
-  const totalWithdraw = state.savings
-    .filter(s => s.type === 'withdrawal')
-    .reduce((sum, s) => sum + (Number(s.amount)||0), 0);
-  const current = totalDeposit - totalWithdraw;
-
-  const target = state.goal.target;
-  const pctRaw = (current / target) * 100;
-  const pct = Math.round(pctRaw);
-  const barWidth = Math.min(Math.max(pctRaw, 0), 100);
-  const remaining = target - current;
-  const complete = current >= target;
-
-  const labelHtml = state.goal.label
-    ? `<div class="goal-label"><i class="fas fa-tag"></i>${esc(state.goal.label)}</div>`
-    : '';
-
-  const remainingHtml = complete
-    ? `<div class="goal-complete-badge"><i class="fas fa-check-circle"></i> Goal reached!</div>`
-    : `<div class="goal-remaining"><strong>${fmtNaira(remaining)}</strong> to go</div>`;
-
-  content.innerHTML = `
-    ${labelHtml}
-    <div class="goal-progress">
-      <div class="goal-progress-bar">
-        <div class="goal-progress-fill" style="width:${barWidth}%"></div>
-      </div>
-      <div class="goal-numbers">
-        <div class="goal-amount">
-          ${fmtNaira(current)}<small>of ${fmtNaira(target)}</small>
-        </div>
-        <div class="goal-pct ${complete ? 'complete' : ''}">${pct}%</div>
-      </div>
-    </div>
-    ${remainingHtml}
-  `;
-
-  // Rebind gear
-  const gear = document.getElementById('goalEditBtn');
-  if(gear){
-    gear.onclick = openGoalSettingsModal;
-  }
-}
-
-function renderLedger(){
-  const list = document.getElementById('ledgerList');
-  const empty = document.getElementById('ledgerEmpty');
-  const all = filteredSavings().sort((a,b)=>
-    (b.date||'').localeCompare(a.date||'') || (b.id||'').localeCompare(a.id||''));
-  const items = all.slice(0, ui.visibleSavingsLimit);
-
-  if(!all.length){
-    list.innerHTML = '';
-    empty.classList.remove('hidden');
-    return;
-  }
-  empty.classList.add('hidden');
-
-  list.innerHTML = items.map(s => {
-    const isDep = s.type === 'deposit';
-    const noteHtml = s.note
-      ? `<div class="lr-note">${esc(s.note)}</div>`
-      : `<div class="lr-note empty">No note</div>`;
-
-    const tagHtml = (!isDep && s.tag)
-      ? `<span class="ledger-tag tag-${s.tag.toLowerCase()}">${esc(s.tag)}</span>`
-      : '';
-
-    return `<div class="ledger-row ${isDep?'deposit':'withdrawal'}" data-id="${s.id}">
-      <div class="lr-icon"><i class="fas fa-arrow-${isDep?'down':'up'}"></i></div>
-      <div class="lr-main">
-        ${noteHtml}
-        <div class="lr-sub">${shortDate(s.date)}${tagHtml}</div>
-      </div>
-      <div class="lr-amt num">${isDep?'+':'-'}${fmtNaira(s.amount)}</div>
-    </div>`;
-  }).join('');
-
-  if(all.length > ui.visibleSavingsLimit){
-    const btn = document.createElement('button');
-    btn.className = 'show-more-btn';
-    btn.textContent = `Show more (${all.length - ui.visibleSavingsLimit} remaining)`;
-    btn.onclick = () => { ui.visibleSavingsLimit += 8; renderLedger(); };
-    list.appendChild(btn);
-  }
-
-  list.querySelectorAll('.ledger-row').forEach(row => {
-    row.onclick = () => openLedgerDetail(row.dataset.id);
-  });
-}
-
-/* ============================================================
-   RENDER — MASTER
-   ============================================================ */
-function render(){
-  applyTheme();
-  updateFab();
-  if(ui.activeTab === 'budget') renderBudget();
-  else renderSavings();
-}
-
-/* ============================================================
-   MODAL SYSTEM
-   ============================================================ */
-const overlay = document.getElementById('modalOverlay');
-const modal = document.getElementById('modalContent');
-
-function openModal(html){
-  modal.innerHTML = html;
-  overlay.classList.add('active');
-  const close = modal.querySelector('.close-x');
-  if(close) close.onclick = closeModal;
-}
-function closeModal(){
-  overlay.classList.remove('active');
-  modal.innerHTML = '';
-}
-overlay.addEventListener('click', (e) => { if(e.target === overlay) closeModal(); });
-
-/* ============================================================
-   TOAST + UNDO
-   ============================================================ */
-let toastTimer = null;
-function toast(msg, actionLabel, actionFn){
-  const el = document.getElementById('toast');
-  el.innerHTML = '';
-  const span = document.createElement('span');
-  span.textContent = msg;
-  el.appendChild(span);
-  if(actionLabel && actionFn){
-    const btn = document.createElement('button');
-    btn.textContent = actionLabel;
-    btn.onclick = () => { actionFn(); el.classList.remove('show'); };
-    el.appendChild(btn);
-  }
-  el.classList.add('show');
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), 3500);
-}
-
-/* ============================================================
-   ADD / EDIT ENTRY MODAL
-   ============================================================ */
-function openEntryModal(entry){
-  const editing = !!entry;
-  const e = entry || {
-    id: uid(),
-    date: todayISO(currentAnchorDate()),
-    type: 'Expense',
-    category: '',
-    description: '',
-    amount: '',
-    recurring: false
-  };
-
-  const categories = Array.from(new Set(
-    state.entries.map(x => x.category).filter(Boolean)
-  )).sort();
-
-  const recurringTemplates = Array.from(new Set(
-    state.entries.filter(x => x.recurring).map(x => x.category+'|'+x.description+'|'+x.amount+'|'+x.type)
-  )).map(k => {
-    const [category, description, amount, type] = k.split('|');
-    return { category, description, amount: Number(amount), type };
-  });
-
-  const chipsHtml = recurringTemplates.length
-    ? `<div class="form-group">
-         <label>Recurring templates</label>
-         <div class="chip-row">
-           ${recurringTemplates.map((t,i) => `
-             <button type="button" class="chip" data-chip="${i}">
-               ${esc(t.category || t.description || 'Entry')}
-               <span class="chip-amt">${fmtNaira(t.amount)}</span>
-             </button>`).join('')}
-         </div>
-       </div>`
-    : '';
-
-  openModal(`
-    <div class="modal-header">
-      <h2>${editing ? 'Edit Entry' : 'Add Entry'}</h2>
-      <button class="close-x">&times;</button>
-    </div>
-
-    ${chipsHtml}
-
-    <div class="seg-control" id="entryTypeControl">
-      <button type="button" data-type="Expense" class="${e.type==='Expense'?'active seg-expense':''}">Expense</button>
-      <button type="button" data-type="Income"  class="${e.type==='Income'?'active seg-income':''}">Income</button>
-    </div>
-
-    <div class="form-group">
-      <label>Amount</label>
-      <div class="amount-wrap">
-        <span>${CURRENCY}</span>
-        <input type="number" id="eAmount" inputmode="decimal" placeholder="0" value="${e.amount||''}">
-      </div>
-    </div>
-
-    <div class="form-group">
-      <label>Category</label>
-      <input type="text" id="eCategory" list="catList" placeholder="e.g. Food" value="${esc(e.category)}" maxlength="40">
-      <datalist id="catList">${categories.map(c=>`<option value="${esc(c)}">`).join('')}</datalist>
-    </div>
-
-    <div class="form-group">
-      <label>Description <span style="text-transform:none;font-weight:500;color:var(--muted)">(optional)</span></label>
-      <input type="text" id="eDescription" placeholder="What was this for?" value="${esc(e.description)}" maxlength="120">
-    </div>
-
-    <div class="form-group">
-      <label>Date</label>
-      <input type="date" id="eDate" value="${e.date}">
-    </div>
-
-    <div class="form-group" style="flex-direction:row;align-items:center;gap:12px;margin-top:4px">
-      <label style="padding:0;text-transform:none;font-size:.88rem;font-weight:600;color:var(--text);letter-spacing:0">
-        Recurring template
-      </label>
-      <input type="checkbox" id="eRecurring" ${e.recurring?'checked':''} style="width:20px;height:20px;accent-color:var(--accent);margin-left:auto">
-    </div>
-
-    <button type="button" class="btn btn-primary" id="eSaveBtn">
-      ${editing ? 'Save Changes' : 'Add Entry'}
-    </button>
-    ${editing ? `<button type="button" class="btn btn-danger" id="eDeleteBtn">Delete Entry</button>` : ''}
-  `);
-
-  // Chips prefill
-  modal.querySelectorAll('.chip').forEach(chip => {
-    chip.onclick = () => {
-      const t = recurringTemplates[Number(chip.dataset.chip)];
-      document.getElementById('eAmount').value = t.amount;
-      document.getElementById('eCategory').value = t.category;
-      document.getElementById('eDescription').value = t.description;
-      setEntryType(t.type);
-    };
-  });
-
-  // Segmented control
-  function setEntryType(type){
-    e.type = type;
-    modal.querySelectorAll('#entryTypeControl button').forEach(b =>
-      b.classList.toggle('active', b.dataset.type === type));
-    modal.querySelectorAll('#entryTypeControl button').forEach(b => {
-      b.classList.remove('seg-income','seg-expense');
-      if(b.classList.contains('active')) b.classList.add(type==='Income'?'seg-income':'seg-expense');
-    });
-  }
-  modal.querySelectorAll('#entryTypeControl button').forEach(b => {
-    b.onclick = () => setEntryType(b.dataset.type);
-  });
-
-  // Save
-  document.getElementById('eSaveBtn').onclick = () => {
-    const amount = Number(document.getElementById('eAmount').value);
-    if(!amount || amount <= 0){ toast('Enter an amount'); return; }
-    const data = {
-      id: e.id,
-      date: document.getElementById('eDate').value || todayISO(),
-      type: e.type,
-      category: document.getElementById('eCategory').value.trim(),
-      description: document.getElementById('eDescription').value.trim(),
-      amount: amount,
-      recurring: document.getElementById('eRecurring').checked
-    };
-    if(editing){
-      const idx = state.entries.findIndex(x => x.id === e.id);
-      if(idx >= 0) state.entries[idx] = data;
-    } else {
-      state.entries.unshift(data);
-    }
-    saveState();
-    closeModal();
-    render();
-    toast(editing ? 'Entry updated' : 'Entry added');
-  };
-
-  if(editing){
-    document.getElementById('eDeleteBtn').onclick = () => {
-      deleteEntry(e.id);
-      closeModal();
-    };
-  }
-}
-
-function openEntryDetail(id){
-  const e = state.entries.find(x => x.id === id);
-  if(!e) return;
-
-  openModal(`
-    <div class="modal-header">
-      <h2>${esc(e.description || e.category || (e.type==='Income'?'Income':'Expense'))}</h2>
-      <button class="close-x">&times;</button>
-    </div>
-
-    <div class="detail-kv"><span class="kv-label">Type</span><span class="kv-val">${esc(e.type)}</span></div>
-    <div class="detail-kv"><span class="kv-label">Amount</span><span class="kv-val num" style="color:${e.type==='Income'?'var(--green)':'var(--red)'}">${e.type==='Income'?'+':'-'}${fmtNairaCents(e.amount)}</span></div>
-    <div class="detail-kv"><span class="kv-label">Date</span><span class="kv-val">${niceDate(e.date)}</span></div>
-    ${e.category ? `<div class="detail-kv"><span class="kv-label">Category</span><span class="kv-val">${esc(e.category)}</span></div>` : ''}
-    ${e.description ? `<div class="detail-kv"><span class="kv-label">Description</span><span class="kv-val">${esc(e.description)}</span></div>` : ''}
-    <div class="detail-kv"><span class="kv-label">Recurring</span><span class="kv-val">${e.recurring?'Yes':'No'}</span></div>
-
-    ${ui.viewOnly ? '' : `
-      <button type="button" class="btn btn-primary" id="dEditBtn" style="margin-top:16px">Edit</button>
-      <button type="button" class="btn btn-danger" id="dDeleteBtn">Delete</button>
-    `}
-  `);
-
-  if(!ui.viewOnly){
-    document.getElementById('dEditBtn').onclick = () => {
-      closeModal();
-      openEntryModal(e);
-    };
-    document.getElementById('dDeleteBtn').onclick = () => {
-      deleteEntry(e.id);
-      closeModal();
-    };
-  }
-}
-
-function deleteEntry(id){
-  const idx = state.entries.findIndex(x => x.id === id);
-  if(idx < 0) return;
-  const removed = state.entries[idx];
-  state.entries.splice(idx, 1);
-  saveState();
-  render();
-  toast('Entry deleted', 'Undo', () => {
-    state.entries.splice(idx, 0, removed);
-    saveState();
-    render();
-  });
-}
-
-/* ============================================================
-   ADD SAVINGS MODAL (deposit / withdraw)
-   ============================================================ */
-function openSavingsModal(type){
-  const isDep = type === 'deposit';
-  let selectedTag = null;
-  openModal(`
-    <div class="modal-header">
-      <h2>${isDep ? 'Add Deposit' : 'Record Withdrawal'}</h2>
-      <button class="close-x">&times;</button>
-    </div>
-
-      <div class="form-group">
-      <label>Amount</label>
-      <div class="amount-wrap">
-        <span>${CURRENCY}</span>
-        <input type="number" id="sAmount" inputmode="decimal" placeholder="0">
-      </div>
-    </div>
-
-    ${isDep ? `
-      <div class="quick-add-row">
-        <button type="button" class="quick-add-chip" data-quick="1000">₦1k</button>
-        <button type="button" class="quick-add-chip" data-quick="5000">₦5k</button>
-        <button type="button" class="quick-add-chip" data-quick="10000">₦10k</button>
-        <button type="button" class="quick-add-chip" data-quick="20000">₦20k</button>
-      </div>
-    ` : ''}
-
-    <div class="form-group">
-      <label>Note <span style="text-transform:none;font-weight:500;color:var(--muted)">(optional)</span></label>
-      <input type="text" id="sNote" placeholder="${isDep ? 'e.g. Monthly savings' : 'What did you use it for?'}" maxlength="120">
-    </div>
-
-    ${!isDep ? `
-      <div class="form-group">
-        <label>Reason <span style="text-transform:none;font-weight:500;color:var(--muted)">(optional)</span></label>
-        <div class="tag-picker" id="tagPicker">
-          <button type="button" class="tag-pick" data-tag="Emergency"><i class="fas fa-bolt"></i> Emergency</button>
-          <button type="button" class="tag-pick" data-tag="Planned"><i class="fas fa-calendar-check"></i> Planned</button>
-          <button type="button" class="tag-pick" data-tag="Temptation"><i class="fas fa-candy-cane"></i> Temptation</button>
-          <button type="button" class="tag-pick" data-tag="Other"><i class="fas fa-circle"></i> Other</button>
-        </div>
-      </div>
-    ` : ''}
-
-    <div class="form-group">
-      <label>Date</label>
-      <input type="date" id="sDate" value="${todayISO()}">
-    </div>
-
-    <button type="button" class="btn btn-primary" id="sSaveBtn">
-      ${isDep ? 'Add Deposit' : 'Record Withdrawal'}
-    </button>
-  `);
-
-  // Quick-add chips (deposit only)
-  modal.querySelectorAll('[data-quick]').forEach(chip => {
-    chip.onclick = () => {
-      const amtInput = document.getElementById('sAmount');
-      const v = chip.dataset.quick;
-      amtInput.value = v;
-      amtInput.focus();
-    };
-  });
-
-  // Tag picker (withdrawal only)
-  modal.querySelectorAll('.tag-pick').forEach(btn => {
-    btn.onclick = () => {
-      const tag = btn.dataset.tag;
-      if(selectedTag === tag){
-        selectedTag = null;
-        btn.classList.remove('active');
-      } else {
-        selectedTag = tag;
-        modal.querySelectorAll('.tag-pick').forEach(b => b.classList.remove('active'));
-        btn.classList.add('active');
-      }
-    };
-  });
-
-  document.getElementById('sSaveBtn').onclick = () => {
-    const amount = Number(document.getElementById('sAmount').value);
-    if(!amount || amount <= 0){ toast('Enter an amount'); return; }
-    const data = {
-      id: uid(),
-      date: document.getElementById('sDate').value || todayISO(),
-      type: isDep ? 'deposit' : 'withdrawal',
-      amount: amount,
-      note: document.getElementById('sNote').value.trim()
-    };
-    // Attach tag if withdrawal and picked
-    if(!isDep && selectedTag){
-      data.tag = selectedTag;
-    }
-    state.savings.unshift(data);
-    saveState();
-    closeModal();
-    render();
-    toast(isDep ? 'Deposit added' : 'Withdrawal recorded');
-  };
-}
-
 function openLedgerDetail(id){
-  const s = state.savings.find(x => x.id === id);
-  if(!s) return;
-  const isDep = s.type === 'deposit';
-
-  openModal(`
-    <div class="modal-header">
-      <h2>${isDep ? 'Deposit' : 'Withdrawal'}</h2>
-      <button class="close-x">&times;</button>
-    </div>
-
-    <div class="detail-kv"><span class="kv-label">Amount</span><span class="kv-val num" style="color:${isDep?'var(--emerald)':'var(--red)'}">${isDep?'+':'-'}${fmtNairaCents(s.amount)}</span></div>
-    <div class="detail-kv"><span class="kv-label">Date</span><span class="kv-val">${niceDate(s.date)}</span></div>
-    <div class="detail-kv"><span class="kv-label">Note</span><span class="kv-val">${esc(s.note || '—')}</span></div>
-    ${(!isDep && s.tag) ? `<div class="detail-kv"><span class="kv-label">Reason</span><span class="kv-val"><span class="ledger-tag tag-${s.tag.toLowerCase()}">${esc(s.tag)}</span></span></div>` : ''}
-
-    ${ui.viewOnly ? '' : `
-      <button type="button" class="btn btn-danger" id="ldDeleteBtn" style="margin-top:16px">Delete</button>
-    `}
-  `);
-
-  if(!ui.viewOnly){
-    document.getElementById('ldDeleteBtn').onclick = () => {
-      const idx = state.savings.findIndex(x => x.id === id);
-      if(idx < 0) return;
-      const removed = state.savings[idx];
-      state.savings.splice(idx, 1);
-      saveState();
-      closeModal();
-      render();
-      toast('Savings entry deleted', 'Undo', () => {
-        state.savings.splice(idx, 0, removed);
-        saveState();
-        render();
-      });
-    };
-  }
+ const s=state.savings.find(x=>x.id===id);if(!s)return;const dep=s.type==='deposit';
+ const g=state.goals.find(x=>x.id===s.goalId);
+ openModal(`<div class="modal-header"><h2>${dep?'Deposit':'Withdrawal'}</h2><button class="close-x">&times;</button></div>
+  <div class="detail-kv"><span class="kv-label">Amount</span><span class="kv-val num" style="color:${dep?'var(--green)':'var(--red)'}">${dep?'+':'-'}${fmtC(s.amount)}</span></div>
+  <div class="detail-kv"><span class="kv-label">Date</span><span class="kv-val">${niceDate(s.date)}</span></div>
+  <div class="detail-kv"><span class="kv-label">Note</span><span class="kv-val">${esc(s.note||'—')}</span></div>
+  ${g?`<div class="detail-kv"><span class="kv-label">Goal</span><span class="kv-val">${esc(g.label)}</span></div>`:''}
+  ${s.tag?`<div class="detail-kv"><span class="kv-label">Reason</span><span class="kv-val">${esc(s.tag)}</span></div>`:''}
+  ${ui.viewOnly?'':'<button class="btn btn-danger" id="ldDeleteBtn">Delete</button>'}`);
+ const del=$('ldDeleteBtn');
+ if(del)del.onclick=()=>{const i=state.savings.findIndex(x=>x.id===id);const removed=state.savings[i];
+  state.savings.splice(i,1);saveState();closeModal();render();
+  toast('Savings Entry Deleted','Undo',()=>{state.savings.splice(i,0,removed);saveState();render();});};
 }
-
-/* ============================================================
-   RECURRING MANAGER
-   ============================================================ */
+/* ---------- Entry add/edit/detail ---------- */
+function openEntryModal(entry,presetType){
+ const editing=!!entry;
+ const e=entry?{...entry}:{id:uid(),date:todayISO(),type:presetType||'Expense',category:'',description:'',amount:'',recurring:false};
+ const cats=[...new Set([...CATEGORIES,...state.entries.map(x=>x.category).filter(Boolean)])];
+ const templates=[...new Set(state.entries.filter(x=>x.recurring)
+  .map(x=>x.category+'|'+x.description+'|'+x.amount+'|'+x.type))]
+  .map(k=>{const[a,b,c,d]=k.split('|');return{category:a,description:b,amount:Number(c),type:d};});
+ openModal(`<div class="modal-header"><h2>${editing?'Edit Entry':'Add '+(e.type==='Income'?'Income':'Expense')}</h2><button class="close-x">&times;</button></div>
+  ${templates.length&&!editing?`<div class="form-group"><label>Recurring Templates</label><div class="chip-row">
+   ${templates.map((t,i)=>`<button type="button" class="chip" data-chip="${i}">${esc(t.category||t.description||'Entry')} · ${fmt(t.amount)}</button>`).join('')}</div></div>`:''}
+  <div class="seg-control" id="typeSeg">
+   <button type="button" data-type="Expense" class="${e.type==='Expense'?'active':''}">Expense</button>
+   <button type="button" data-type="Income" class="${e.type==='Income'?'active':''}">Income</button></div>
+  <div class="form-group"><label>Amount</label>
+   <div class="amount-wrap"><span>${CUR}</span><input type="number" id="eAmount" inputmode="decimal" placeholder="0" value="${e.amount||''}"></div></div>
+  <div class="form-group"><label>Category</label>
+   <input id="eCategory" list="catList" placeholder="E.g. Food" maxlength="40" value="${esc(e.category)}">
+   <datalist id="catList">${cats.map(c=>`<option value="${esc(c)}">`).join('')}</datalist></div>
+  <div class="form-group"><label>Description (Optional)</label>
+   <input id="eDescription" placeholder="What Was This For?" maxlength="120" value="${esc(e.description)}"></div>
+  <div class="form-group"><label>Date</label><input type="date" id="eDate" value="${e.date}"></div>
+  <div class="set-row" style="padding:4px 0 12px"><span>Recurring Template</span>
+   <span class="spacer"></span><label class="switch"><input type="checkbox" id="eRecurring" ${e.recurring?'checked':''}><span class="switch-track"></span></label></div>
+  <button class="btn btn-primary" id="eSaveBtn">${editing?'Save Changes':'Add Entry'}</button>
+  ${editing?'<button class="btn btn-danger" id="eDeleteBtn">Delete Entry</button>':''}`);
+ function setType(t){e.type=t;modal.querySelectorAll('#typeSeg button')
+  .forEach(b=>b.classList.toggle('active',b.dataset.type===t));}
+ modal.querySelectorAll('#typeSeg button').forEach(b=>b.onclick=()=>setType(b.dataset.type));
+ modal.querySelectorAll('[data-chip]').forEach(ch=>ch.onclick=()=>{
+  const t=templates[Number(ch.dataset.chip)];
+  $('eAmount').value=t.amount;$('eCategory').value=t.category;$('eDescription').value=t.description;setType(t.type);});
+ $('eSaveBtn').onclick=()=>{
+  const amount=Number($('eAmount').value)||0;if(amount<=0){toast('Enter An Amount');return;}
+  const data={id:e.id,date:$('eDate').value||todayISO(),type:e.type,
+   category:$('eCategory').value.trim(),description:$('eDescription').value.trim(),
+   amount,recurring:$('eRecurring').checked};
+  if(editing){const i=state.entries.findIndex(x=>x.id===e.id);if(i>=0)state.entries[i]={...state.entries[i],...data};}
+  else state.entries.unshift(data);
+  saveState();closeModal();render();toast(editing?'Entry Updated':'Entry Added');};
+ const del=$('eDeleteBtn');
+ if(del)del.onclick=()=>{deleteEntry(e.id);closeModal();};
+}
+function openEntryDetail(id){
+ const e=state.entries.find(x=>x.id===id);if(!e)return;const inc=e.type==='Income';
+ openModal(`<div class="modal-header"><h2>${esc(e.description||e.category||e.type)}</h2><button class="close-x">&times;</button></div>
+  <div class="detail-kv"><span class="kv-label">Type</span><span class="kv-val">${esc(e.type)}</span></div>
+  <div class="detail-kv"><span class="kv-label">Amount</span><span class="kv-val num" style="color:${inc?'var(--green)':'var(--red)'}">${inc?'+':'-'}${fmtC(e.amount)}</span></div>
+  <div class="detail-kv"><span class="kv-label">Date</span><span class="kv-val">${niceDate(e.date)}</span></div>
+  ${e.category?`<div class="detail-kv"><span class="kv-label">Category</span><span class="kv-val">${esc(e.category)}</span></div>`:''}
+  ${e.description?`<div class="detail-kv"><span class="kv-label">Description</span><span class="kv-val">${esc(e.description)}</span></div>`:''}
+  <div class="detail-kv"><span class="kv-label">Recurring</span><span class="kv-val">${e.recurring?'Yes':'No'}</span></div>
+  ${ui.viewOnly?'':'<button class="btn btn-primary" id="dEditBtn">Edit</button><button class="btn btn-danger" id="dDeleteBtn">Delete</button>'}`);
+ if(!ui.viewOnly){$('dEditBtn').onclick=()=>openEntryModal(e);
+  $('dDeleteBtn').onclick=()=>{deleteEntry(e.id);closeModal();};}
+}
+function deleteEntry(id){
+ const i=state.entries.findIndex(x=>x.id===id);if(i<0)return;
+ const removed=state.entries[i];state.entries.splice(i,1);saveState();render();
+ toast('Entry Deleted','Undo',()=>{state.entries.splice(i,0,removed);saveState();render();});
+}
 function openRecurringModal(){
-  const templates = Array.from(new Set(
-    state.entries.filter(x => x.recurring).map(x => x.category+'|'+x.description+'|'+x.amount+'|'+x.type)
-  )).map(k => {
-    const [category, description, amount, type] = k.split('|');
-    return { category, description, amount: Number(amount), type };
-  });
-
-  const inPeriod = entriesInPeriod();
-  const addedKeys = new Set(inPeriod.filter(x => x.recurring).map(x => x.category+'|'+x.description+'|'+x.amount+'|'+x.type));
-  const pending = templates.filter(t => !addedKeys.has(t.category+'|'+t.description+'|'+t.amount+'|'+t.type));
-
-  openModal(`
-    <div class="modal-header">
-      <h2>Recurring</h2>
-      <button class="close-x">&times;</button>
-    </div>
-
-    ${templates.length === 0 ? `
-      <div class="spend-empty">No recurring templates yet. When you add an entry, toggle "Recurring template" to save it here.</div>
-    ` : `
-      <div class="form-group">
-        <label>Ready to add this period</label>
-        ${pending.length === 0
-          ? `<div class="spend-empty">All recurring entries already added ✓</div>`
-          : `<div class="chip-row">
-              ${pending.map((t,i) => `
-                <button type="button" class="chip" data-add="${i}">
-                  ${esc(t.category || t.description || 'Entry')}
-                  <span class="chip-amt">${fmtNaira(t.amount)}</span>
-                  <i class="fas fa-plus" style="margin-left:2px"></i>
-                </button>`).join('')}
-            </div>`}
-      </div>
-
-      <div class="form-group" style="margin-top:20px">
-        <label>All recurring templates</label>
-        ${templates.map((t,i) => `
-          <div class="detail-kv" style="padding:10px 0">
-            <span class="kv-label">${esc(t.category || '—')} · ${esc(t.description || t.type)}</span>
-            <span class="kv-val num">${fmtNaira(t.amount)}</span>
-          </div>`).join('')}
-      </div>
-    `}
-  `);
-
-  modal.querySelectorAll('[data-add]').forEach(chip => {
-    chip.onclick = () => {
-      const t = pending[Number(chip.dataset.add)];
-      const anchor = currentAnchorDate();
-      const data = {
-        id: uid(),
-        date: todayISO(anchor),
-        type: t.type,
-        category: t.category,
-        description: t.description,
-        amount: t.amount,
-        recurring: true
-      };
-      state.entries.unshift(data);
-      saveState();
-      closeModal();
-      render();
-      toast('Added from recurring');
-    };
-  });
+ const templates=[...new Set(state.entries.filter(x=>x.recurring)
+  .map(x=>x.category+'|'+x.description+'|'+x.amount+'|'+x.type))]
+  .map(k=>{const[a,b,c,d]=k.split('|');return{category:a,description:b,amount:Number(c),type:d};});
+ const now=new Date();
+ const added=new Set(monthEntries(now.getFullYear(),now.getMonth()).filter(x=>x.recurring)
+  .map(x=>x.category+'|'+x.description+'|'+x.amount+'|'+x.type));
+ const pending=templates.filter(t=>!added.has(t.category+'|'+t.description+'|'+t.amount+'|'+t.type));
+ openModal(`<div class="modal-header"><h2>Recurring</h2><button class="close-x">&times;</button></div>
+  ${!templates.length?'<div class="empty">No recurring templates yet. Toggle “Recurring Template” when adding an entry.</div>'
+  :`<div class="form-group"><label>Ready To Add This Month</label>
+    ${pending.length?`<div class="chip-row">${pending.map((t,i)=>`<button class="chip" data-add="${i}">${esc(t.category||t.description||'Entry')} · ${fmt(t.amount)} +</button>`).join('')}</div>`
+     :'<div class="small soft">All recurring entries already added this month.</div>'}</div>
+    <div class="form-group"><label>All Recurring Templates</label>
+    ${templates.map(t=>`<div class="detail-kv"><span class="kv-label">${esc(t.category||'—')} · ${esc(t.description||t.type)}</span><span class="kv-val num">${fmt(t.amount)}</span></div>`).join('')}</div>`}`);
+ modal.querySelectorAll('[data-add]').forEach(ch=>ch.onclick=()=>{
+  const t=pending[Number(ch.dataset.add)];
+  state.entries.unshift({id:uid(),date:todayISO(),type:t.type,category:t.category,description:t.description,amount:t.amount,recurring:true});
+  saveState();closeModal();render();toast('Added From Recurring');});
 }
-
-/* ============================================================
-   ENVELOPE EDITOR MODAL
-   ============================================================ */
-function openEnvelopeEditor(){
-  // Existing categories from entries (to offer as suggestions)
-  const existingCats = Array.from(new Set(
-    state.entries
-      .filter(e => e.type === 'Expense' && e.category)
-      .map(e => e.category.trim())
-  )).sort();
-
-  // Working copy of envelopes
-  let draft = state.budget.envelopes.map(e => ({ ...e }));
-  if(draft.length === 0){
-    draft = [{ id: uid(), category: '', amount: 0 }];
-  }
-
-  openModal(`
-    <div class="modal-header">
-      <h2>Category Envelopes</h2>
-      <button class="close-x">&times;</button>
-    </div>
-    <div style="font-size:.82rem;color:var(--muted);line-height:1.55;margin-bottom:16px">
-      Set a spending limit per category. Leave blank to skip.
-    </div>
-    <div id="envelopeEditorList"></div>
-    <button type="button" class="envelope-add-btn" id="addEnvelopeBtn">
-      <i class="fas fa-plus"></i> Add another category
-    </button>
-
-    ${existingCats.length ? `
-      <div style="margin-top:16px;font-size:.72rem;font-weight:700;color:var(--muted);text-transform:uppercase;letter-spacing:.06em">
-        Suggestions
-      </div>
-      <div class="envelope-suggestions" id="envelopeSuggestions">
-        ${existingCats.map(c => `<button type="button" class="envelope-suggestion" data-cat="${esc(c)}">${esc(c)}</button>`).join('')}
-      </div>
-    ` : ''}
-
-    <button type="button" class="btn btn-primary" id="saveEnvelopesBtn" style="margin-top:20px">
-      Save envelopes
-    </button>
-  `);
-
-  // Render the current draft list
-  function renderEditorList(){
-    const list = document.getElementById('envelopeEditorList');
-    list.innerHTML = draft.map((env, i) => `
-      <div class="envelope-edit-row" data-i="${i}">
-        <input type="text" class="env-cat" placeholder="Category" value="${esc(env.category)}" maxlength="40">
-        <div class="amount-wrap">
-          <span>${CURRENCY}</span>
-          <input type="number" class="env-amt" inputmode="decimal" placeholder="0" value="${env.amount || ''}">
-        </div>
-        <button type="button" class="envelope-remove-btn" data-remove="${i}" title="Remove">
-          <i class="fas fa-times"></i>
-        </button>
-      </div>
-    `).join('');
-
-    // Bind inputs
-    list.querySelectorAll('.envelope-edit-row').forEach(row => {
-      const i = Number(row.dataset.i);
-      const catInput = row.querySelector('.env-cat');
-      const amtInput = row.querySelector('.env-amt');
-      catInput.oninput = () => { draft[i].category = catInput.value; };
-      amtInput.oninput = () => { draft[i].amount = Number(amtInput.value) || 0; };
-    });
-
-    // Bind remove
-    list.querySelectorAll('[data-remove]').forEach(btn => {
-      btn.onclick = () => {
-        const i = Number(btn.dataset.remove);
-        draft.splice(i, 1);
-        if(draft.length === 0){
-          draft.push({ id: uid(), category: '', amount: 0 });
-        }
-        renderEditorList();
-      };
-    });
-  }
-
-  renderEditorList();
-
-  // Add row
-  document.getElementById('addEnvelopeBtn').onclick = () => {
-    draft.push({ id: uid(), category: '', amount: 0 });
-    renderEditorList();
-    // Focus the newest category input
-    const rows = document.querySelectorAll('.envelope-edit-row');
-    const last = rows[rows.length - 1];
-    if(last) last.querySelector('.env-cat').focus();
-  };
-
-  // Suggestion chips — click to fill next empty slot
-  const suggestions = document.getElementById('envelopeSuggestions');
-  if(suggestions){
-    suggestions.querySelectorAll('.envelope-suggestion').forEach(btn => {
-      btn.onclick = () => {
-        const cat = btn.dataset.cat;
-        // Already present? skip
-        if(draft.some(e => e.category === cat)) return;
-        // Find first empty slot, or add a new one
-        const emptyIdx = draft.findIndex(e => !e.category);
-        if(emptyIdx >= 0){
-          draft[emptyIdx].category = cat;
-        } else {
-          draft.push({ id: uid(), category: cat, amount: 0 });
-        }
-        renderEditorList();
-      };
-    });
-  }
-
-  // Save
-  document.getElementById('saveEnvelopesBtn').onclick = () => {
-    // Filter out empties
-    const cleaned = draft
-      .filter(e => e.category && e.category.trim() && Number(e.amount) > 0)
-      .map(e => ({
-        id: e.id || uid(),
-        category: e.category.trim(),
-        amount: Number(e.amount)
-      }));
-    state.budget.envelopes = cleaned;
-    saveState();
-    closeModal();
-    render();
-    toast('Envelopes saved');
-  };
+/* ---------- Stats / subscriptions / recap ---------- */
+function normKey(s){return String(s||'').toLowerCase().replace(/[^a-z0-9 ]/g,' ').replace(/\s+/g,' ').trim();}
+function detectSubscriptions(){
+ const groups={};
+ state.entries.filter(e=>e.type==='Expense').forEach(e=>{
+  const key=normKey(e.description||e.category);if(!key)return;
+  (groups[key]=groups[key]||[]).push(e);});
+ const subs=[];
+ Object.entries(groups).forEach(([key,list])=>{
+  const byAmount={};
+  list.forEach(e=>{const a=Math.round(Number(e.amount)||0);(byAmount[a]=byAmount[a]||[]).push(e);});
+  Object.entries(byAmount).forEach(([amt,items])=>{
+   const months=new Set(items.map(e=>(e.date||'').slice(0,7)));
+   const recurring=items.some(e=>e.recurring);
+   if(months.size>=2||(recurring&&items.length>=1&&/spotify|netflix|chow|subscription|premium|dstv|gotv|showmax|apple|google|icloud/i.test(key))){
+    const sorted=[...items].sort((a,b)=>(b.date||'').localeCompare(a.date||''));
+    const override=state.subs[key]||{};
+    if(override.dismissed)return;
+    subs.push({key,name:titleCase(sorted[0].description||sorted[0].category||key),
+     amount:override.amount||Number(amt),detectedAmount:Number(amt),
+     last:sorted[0].date,count:items.length,due:override.due||''});
+   }});
+ });
+ return subs.sort((a,b)=>b.amount-a.amount);
 }
-
-   
-/* ============================================================
-   SEARCH & FILTER MODAL
-   ============================================================ */
-function openSearchModal(){
-  const isSavings = ui.activeTab === 'savings';
-
-  if(isSavings){
-    openModal(`
-      <div class="modal-header">
-        <h2>Search Savings</h2>
-        <button class="close-x">&times;</button>
-      </div>
-      <div class="form-group">
-        <label>Search</label>
-        <input type="text" id="fq" placeholder="Search notes…" value="${esc(ui.search)}">
-      </div>
-      <div class="form-group">
-        <label>Type</label>
-        <select id="fs">
-          <option value="">All</option>
-          <option value="deposit" ${ui.savingsTypeFilter==='deposit'?'selected':''}>Deposits</option>
-          <option value="withdrawal" ${ui.savingsTypeFilter==='withdrawal'?'selected':''}>Withdrawals</option>
-        </select>
-      </div>
-      <button type="button" class="btn btn-primary" id="applyF">Apply</button>
-      <button type="button" class="btn btn-secondary" id="resetF">Reset</button>
-    `);
-    document.getElementById('applyF').onclick = () => {
-      ui.search = document.getElementById('fq').value.trim();
-      ui.savingsTypeFilter = document.getElementById('fs').value;
-      closeModal(); renderSavings();
-    };
-    document.getElementById('resetF').onclick = () => {
-      ui.search = ''; ui.savingsTypeFilter = '';
-      closeModal(); renderSavings();
-    };
-    return;
-  }
-
-  // Budget search
-  const categories = Array.from(new Set(
-    state.entries.map(x => x.category).filter(Boolean)
-  )).sort();
-
-  openModal(`
-    <div class="modal-header">
-      <h2>Search Entries</h2>
-      <button class="close-x">&times;</button>
-    </div>
-    <div class="form-group">
-      <label>Search</label>
-      <input type="text" id="fq" placeholder="Search description or category…" value="${esc(ui.search)}">
-    </div>
-    <div class="form-row">
-      <div class="form-group">
-        <label>Type</label>
-        <select id="ft">
-          <option value="">All</option>
-          <option value="Income" ${ui.typeFilter==='Income'?'selected':''}>Income</option>
-          <option value="Expense" ${ui.typeFilter==='Expense'?'selected':''}>Expense</option>
-        </select>
-      </div>
-      <div class="form-group">
-        <label>Category</label>
-        <select id="fc">
-          <option value="">All</option>
-          ${categories.map(c => `<option value="${esc(c)}" ${ui.categoryFilter===c?'selected':''}>${esc(c)}</option>`).join('')}
-        </select>
-      </div>
-    </div>
-    <button type="button" class="btn btn-primary" id="applyF">Apply</button>
-    <button type="button" class="btn btn-secondary" id="resetF">Reset</button>
-  `);
-  document.getElementById('applyF').onclick = () => {
-    ui.search = document.getElementById('fq').value.trim();
-    ui.typeFilter = document.getElementById('ft').value;
-    ui.categoryFilter = document.getElementById('fc').value;
-    closeModal(); renderBudget();
-  };
-  document.getElementById('resetF').onclick = () => {
-    ui.search = ''; ui.typeFilter = ''; ui.categoryFilter = '';
-    closeModal(); renderBudget();
-  };
+function renewText(sub){
+ let due=sub.due?parseDate(sub.due):null;
+ if(!due&&sub.last){due=parseDate(sub.last);if(due){due.setMonth(due.getMonth()+1);
+  const t=new Date();t.setHours(0,0,0,0);while(due<t)due.setMonth(due.getMonth()+1);}}
+ if(!due)return 'Set A Due Date';
+ const t=new Date();t.setHours(0,0,0,0);
+ const days=Math.round((due-t)/86400000);
+ const label=due.toLocaleDateString('en-GB',{day:'numeric',month:'short'});
+ return `Renews ${label} · ${days===0?'Today':days===1?'In 1 Day':'In '+days+' Days'}`;
 }
-
-/* ============================================================
-   PERIOD PICKER (bottom sheet)
-   ============================================================ */
-function openPeriodPicker(){
-  openModal(`
-    <div class="modal-header">
-      <h2>View Period</h2>
-      <button class="close-x">&times;</button>
+function savingStreakWeeks(){
+ if(!state.savings.length)return 0;
+ const weeks=new Set(state.savings.filter(s=>s.type==='deposit').map(s=>{
+  const d=parseDate(s.date);if(!d)return null;
+  const monday=new Date(d);monday.setDate(d.getDate()-((d.getDay()+6)%7));
+  return todayISO(monday);}).filter(Boolean));
+ let streak=0;const cursor=new Date();cursor.setDate(cursor.getDate()-((cursor.getDay()+6)%7));
+ if(!weeks.has(todayISO(cursor)))cursor.setDate(cursor.getDate()-7);
+ while(weeks.has(todayISO(cursor))){streak++;cursor.setDate(cursor.getDate()-7);}
+ return streak;
+}
+function renderStats(el){
+ const now=new Date();const month=monthEntries(now.getFullYear(),now.getMonth());
+ const spent=sumType(month,'Expense'),earned=sumType(month,'Income');
+ const byCat={};month.filter(e=>e.type==='Expense').forEach(e=>{const k=e.category||'Uncategorized';byCat[k]=(byCat[k]||0)+Number(e.amount||0);});
+ const cats=Object.entries(byCat).sort((a,b)=>b[1]-a[1]);
+ const maxCat=cats.length?cats[0][1]:1;
+ const subs=detectSubscriptions();
+ const subMonthly=subs.reduce((s,x)=>s+x.amount,0);
+ const savedMonth=state.savings.filter(s=>{const d=parseDate(s.date);return d&&d.getFullYear()===now.getFullYear()&&d.getMonth()===now.getMonth();})
+  .reduce((s,x)=>s+(x.type==='deposit'?1:-1)*Number(x.amount||0),0);
+ el.innerHTML=headerHtml()+`
+  <div class="tiles">
+   <div class="tile tint-blue"><div class="lab">Spent In ${MONTHS[now.getMonth()]}</div><div class="val num">${fmt(spent)}</div></div>
+   <div class="tile tint-terra"><div class="lab">Saved In ${MONTHS[now.getMonth()]}</div><div class="val num">${fmt(savedMonth)}</div></div>
+   <div class="tile"><div class="lab">Money In</div><div class="val num">${fmt(earned)}</div></div>
+   <div class="tile tint-gold"><div class="lab">Saving Streak</div><div class="val num">${savingStreakWeeks()} Week${savingStreakWeeks()===1?'':'s'}</div></div>
+  </div>
+  <div class="section-head"><h3>Spending By Category</h3></div>
+  ${cats.length?`<div class="card">${cats.map(([c,a])=>{const st=catStyle(c);
+   return `<div class="bar-row"><div class="bar-label"><span>${esc(c)} · ${spent?Math.round(a/spent*100):0}%</span><span class="num">${fmt(a)}</span></div>
+    <div class="bar-track"><div class="bar-fill" style="width:${a/maxCat*100}%;background:${st[1]}"></div></div></div>`;}).join('')}</div>`
+   :`<div class="card empty"><div class="es-title">No Spending Yet This Month</div>Categories will appear here as you log expenses.</div>`}
+  <div class="section-head"><h3>Subscriptions</h3><span class="small muted num">${fmt(subMonthly)}/Month</span></div>
+  <div class="card">
+   <div class="small soft" style="margin-bottom:6px">Recurring same-amount debits, flagged so nothing renews quietly behind your back. Tap one to set its amount and due date.</div>
+   ${subs.length?subs.map(s=>`<button class="row" data-sub="${esc(s.key)}" style="align-items:flex-start">
+     <span class="chip-icon" style="background:rgba(6,182,212,.13);color:#06b6d4"><i class="fas fa-repeat"></i></span>
+     <span class="row-main"><span class="row-title">${esc(s.name)}</span>
+      <span class="renew-line" style="display:block">${renewText(s)} · Seen ${s.count} Time${s.count===1?'':'s'}</span>
+      <span class="flag-pill">Flagged For Review</span></span>
+     <span class="row-amt"><span class="val num">${fmt(s.amount)}</span><span class="when" style="display:block">Per Month</span></span></button>`).join('')
+    :'<div class="empty"><div class="es-title">No Subscriptions Detected</div>Recurring debits will be flagged here automatically.</div>'}
+   ${subs.length?`<div class="small muted" style="margin-top:10px">That is <span class="num">${fmt(subMonthly*12)}</span> a year across ${subs.length} subscription${subs.length===1?'':'s'}.</div>`:''}
+  </div>
+  <div class="section-head"><h3>Month-End Recap</h3></div>
+  <div class="card"><div class="small soft">A clean summary card for ${MONTHS[now.getMonth()]} — total spent, biggest category, saved, budget left and your streak.</div>
+   <button class="btn btn-primary" id="recapBtn"><i class="fas fa-image"></i> Download Recap Image</button></div>`;
+ bindHeader();
+ el.querySelectorAll('[data-sub]').forEach(b=>b.onclick=()=>openSubModal(b.dataset.sub));
+ $('recapBtn').onclick=downloadRecap;
+}
+function openSubModal(key){
+ const sub=detectSubscriptions().find(s=>s.key===key);if(!sub)return;
+ openModal(`<div class="modal-header"><h2>${esc(sub.name)}</h2><button class="close-x">&times;</button></div>
+  <div class="small soft" style="margin-bottom:14px">Detected at ${fmt(sub.detectedAmount)} · Last charged ${niceDate(sub.last)}. Adjust if your actual share or renewal date differs.</div>
+  <div class="form-group"><label>Amount You Pay</label>
+   <div class="amount-wrap"><span>${CUR}</span><input type="number" id="subAmount" inputmode="decimal" value="${sub.amount}"></div></div>
+  <div class="form-group"><label>Next Due Date</label><input type="date" id="subDue" value="${esc(sub.due||'')}"></div>
+  <button class="btn btn-primary" id="subSaveBtn">Save Subscription</button>
+  <button class="btn btn-danger" id="subDismissBtn">Not A Subscription</button>`);
+ $('subSaveBtn').onclick=()=>{
+  state.subs[key]={amount:Number($('subAmount').value)||sub.amount,due:$('subDue').value||''};
+  saveState();closeModal();render();toast('Subscription Saved');};
+ $('subDismissBtn').onclick=()=>{state.subs[key]={dismissed:true};
+  saveState();closeModal();render();toast('Subscription Dismissed');};
+}
+function downloadRecap(){
+ const now=new Date();const month=monthEntries(now.getFullYear(),now.getMonth());
+ const spent=sumType(month,'Expense');
+ const byCat={};month.filter(e=>e.type==='Expense').forEach(e=>{const k=e.category||'Uncategorized';byCat[k]=(byCat[k]||0)+Number(e.amount||0);});
+ const top=Object.entries(byCat).sort((a,b)=>b[1]-a[1])[0]||['—',0];
+ const saved=state.savings.filter(s=>{const d=parseDate(s.date);return d&&d.getFullYear()===now.getFullYear()&&d.getMonth()===now.getMonth();})
+  .reduce((s,x)=>s+(x.type==='deposit'?1:-1)*Number(x.amount||0),0);
+ const left=state.budget.enabled?state.budget.total-spent:null;
+ const name=state.displayName||'My';
+ const c=document.createElement('canvas');c.width=1080;c.height=1250;
+ const x=c.getContext('2d');
+ x.fillStyle='#e8f0fb';x.fillRect(0,0,1080,1250);
+ x.fillStyle='#ffffff';roundRect(x,60,60,960,1130,48);x.fill();
+ x.fillStyle='#1f5fa8';x.font='700 34px "Plus Jakarta Sans",sans-serif';
+ x.fillText(('CJAYBUDGETS · '+MONTHS[now.getMonth()]+' RECAP').toUpperCase(),120,170);
+ x.fillStyle='#12151f';x.font='800 76px "Plus Jakarta Sans",sans-serif';
+ x.fillText(name+"'s "+MONTHS[now.getMonth()]+',',120,270);
+ x.fillText('Wrapped',120,360);
+ x.font='700 110px "IBM Plex Sans",sans-serif';x.fillText(fmt(spent),120,530);
+ x.fillStyle='#8a8f9c';x.font='600 36px "Plus Jakarta Sans",sans-serif';
+ x.fillText('Spent In '+MONTHS[now.getMonth()],120,590);
+ const rows=[['Biggest Category',top[0]+' · '+fmt(top[1])],
+  ['Saved This Month',fmt(saved)],
+  ['Budget Left',left===null?'No Budget Set':fmt(left)+' of '+fmt(state.budget.total)],
+  ['Saving Streak',savingStreakWeeks()+' Weeks']];
+ let yy=700;
+ rows.forEach(([lab,val])=>{
+  x.strokeStyle='#e3e8ef';x.lineWidth=2;x.beginPath();x.moveTo(120,yy-52);x.lineTo(960,yy-52);x.stroke();
+  x.fillStyle='#8a8f9c';x.font='600 36px "Plus Jakarta Sans",sans-serif';x.fillText(lab,120,yy);
+  x.fillStyle='#12151f';x.font='700 40px "IBM Plex Sans",sans-serif';
+  x.textAlign='right';x.fillText(val,960,yy);x.textAlign='left';yy+=115;});
+ const a=document.createElement('a');
+ a.download='cjaybudgets-'+MONTHS[now.getMonth()].toLowerCase()+'-recap.png';
+ a.href=c.toDataURL('image/png');a.click();
+ toast('Recap Downloaded');
+}
+function roundRect(x,px,py,w,h,r){x.beginPath();x.moveTo(px+r,py);
+ x.arcTo(px+w,py,px+w,py+h,r);x.arcTo(px+w,py+h,px,py+h,r);
+ x.arcTo(px,py+h,px,py,r);x.arcTo(px,py,px+w,py,r);x.closePath();}
+/* ---------- Statement import ---------- */
+const KEYWORD_RULES=[
+ [/chicken republic|kfc|dominos|pizza|restaurant|eatery|food|kitchen|shawarma|suya|bukka|cafe|coffee/i,'Food'],
+ [/uber|bolt|keke|transport|fuel|petrol|filling|nnpc|total energies/i,'Transport'],
+ [/mtn|airtel|glo|9mobile|data|airtime|recharge|vtpass/i,'Data & Airtime'],
+ [/spotify|netflix|chowdeck|chowpass|dstv|gotv|showmax|youtube premium|apple\.com|google play|icloud/i,'Subscriptions'],
+ [/pharmacy|hospital|clinic|medical|health/i,'Health'],
+ [/school|tuition|exam|bookshop|stationery/i,'School'],
+ [/jumia|konga|shoprite|market|store|supermarket/i,'Shopping'],
+ [/salary|allowance|stipend|credit alert|transfer from/i,'Income']];
+function merchantKey(desc){
+ return normKey(desc).replace(/\b(pos|transfer|trf|payment|purchase|debit|credit|ref|txn|agent|terminal|opay|gtb|gtbank|access|uba|firstbank|zenith|kuda|palmpay|moniepoint)\b/g,' ')
+  .replace(/\d+/g,' ').replace(/\s+/g,' ').trim().split(' ').slice(0,4).join(' ');
+}
+function parseCSV(text){
+ const rows=[];let row=[],cell='',quoted=false;
+ for(let i=0;i<text.length;i++){const ch=text[i];
+  if(quoted){if(ch==='"'){if(text[i+1]==='"'){cell+='"';i++;}else quoted=false;}else cell+=ch;}
+  else if(ch==='"')quoted=true;
+  else if(ch===','){row.push(cell);cell='';}
+  else if(ch==='\n'){row.push(cell);rows.push(row);row=[];cell='';}
+  else if(ch!=='\r')cell+=ch;}
+ if(cell||row.length){row.push(cell);rows.push(row);}
+ return rows.filter(r=>r.some(c=>String(c).trim()));
+}
+function parseAmount(s){
+ if(s==null)return NaN;
+ const clean=String(s).replace(/[₦,\s]/g,'').replace(/^\((.*)\)$/,'-$1');
+ const v=parseFloat(clean);return isNaN(v)?NaN:v;
+}
+function parseStmtDate(s){
+ if(!s)return null;const raw=String(s).trim();
+ let m=raw.match(/(\d{4})-(\d{1,2})-(\d{1,2})/);
+ if(m)return{date:`${m[1]}-${String(m[2]).padStart(2,'0')}-${String(m[3]).padStart(2,'0')}`,hour:extractHour(raw)};
+ m=raw.match(/(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/);
+ if(m){let y=Number(m[3]);if(y<100)y+=2000;
+  return{date:`${y}-${String(m[2]).padStart(2,'0')}-${String(m[1]).padStart(2,'0')}`,hour:extractHour(raw)};}
+ m=raw.match(/(\d{1,2})[\s\-](Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*[\s\-](\d{2,4})/i);
+ if(m){const mon=MONTHS.findIndex(x=>x.toLowerCase().startsWith(m[2].toLowerCase()))+1;
+  let y=Number(m[3]);if(y<100)y+=2000;
+  return{date:`${y}-${String(mon).padStart(2,'0')}-${String(m[1]).padStart(2,'0')}`,hour:extractHour(raw)};}
+ const d=new Date(raw);
+ if(!isNaN(d))return{date:todayISO(d),hour:d.getHours()};
+ return null;
+}
+function extractHour(s){const m=String(s).match(/(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)?/i);
+ if(!m)return null;let h=Number(m[1]);
+ if(m[3]){const ap=m[3].toLowerCase();if(ap==='pm'&&h<12)h+=12;if(ap==='am'&&h===12)h=0;}
+ return h;}
+function rowsFromCSV(text){
+ const grid=parseCSV(text);if(grid.length<2)return[];
+ let headerIdx=grid.findIndex(r=>r.some(c=>/date/i.test(c))&&r.some(c=>/amount|debit|credit|narration|description/i.test(c)));
+ let cols={date:0,desc:1,debit:-1,credit:-1,amount:-1};
+ if(headerIdx>=0){
+  grid[headerIdx].forEach((c,i)=>{const h=String(c).toLowerCase();
+   if(/date/.test(h))cols.date=i;
+   else if(/narration|description|details|remark/.test(h))cols.desc=i;
+   else if(/debit|withdrawal|money out/.test(h))cols.debit=i;
+   else if(/credit|deposit|money in/.test(h))cols.credit=i;
+   else if(/amount/.test(h))cols.amount=i;});
+ }else headerIdx=-1;
+ const out=[];
+ for(let i=headerIdx+1;i<grid.length;i++){
+  const r=grid[i];const d=parseStmtDate(r[cols.date]);if(!d)continue;
+  const desc=String(r[cols.desc]||'').trim();if(!desc)continue;
+  let amount=NaN,type='Expense';
+  const debit=cols.debit>=0?parseAmount(r[cols.debit]):NaN;
+  const credit=cols.credit>=0?parseAmount(r[cols.credit]):NaN;
+  if(!isNaN(credit)&&credit>0){amount=credit;type='Income';}
+  else if(!isNaN(debit)&&debit!==0){amount=Math.abs(debit);type='Expense';}
+  else if(cols.amount>=0){const a=parseAmount(r[cols.amount]);
+   if(isNaN(a)||a===0)continue;amount=Math.abs(a);type=a<0?'Expense':'Income';}
+  else continue;
+  if(isNaN(amount)||amount<=0)continue;
+  out.push({date:d.date,hour:d.hour,description:desc,amount,type});
+ }
+ return out;
+}
+function cashChargeSplit(amount,desc){
+ /* Round cash + fixed agent charge: 2100 = 2000+100, 5100 = 5000+100,
+    above 5000 charge ~200, from 10000 ~300 (varies by location). */
+ const tiers=[[100,1000,5000],[200,5001,9999],[300,10000,Infinity]];
+ for(const[charge,min,max]of tiers){
+  const cash=amount-charge;
+  if(cash>=min&&cash<=max&&cash%500===0&&amount%100===0&&cash>=1000){
+   if(/pos|agent|withdraw|cash|atm/i.test(desc)||amount%1000===100||amount%1000===200||amount%1000===300)
+    return{cash,charge};
+  }}
+ return null;
+}
+function categoriseImport(rows){
+ const existingKeys=new Set(state.entries.map(e=>e.date+'|'+Math.round(Number(e.amount)||0)+'|'+normKey(e.description)));
+ const seen=new Set();
+ /* Recurring-transfer pattern: same recipient, repeated, similar amounts/times */
+ const byMerchant={};
+ rows.forEach(r=>{const k=merchantKey(r.description);(byMerchant[k]=byMerchant[k]||[]).push(r);});
+ return rows.map(r=>{
+  const dupKey=r.date+'|'+Math.round(r.amount)+'|'+normKey(r.description);
+  const isDup=existingKeys.has(dupKey)||seen.has(dupKey);seen.add(dupKey);
+  let category='Other',reason='review',why='No clear match — pick a category.',split=null;
+  const mk=merchantKey(r.description);
+  const learned=state.rules.find(rule=>rule.key&&mk.includes(rule.key));
+  if(r.type==='Income'){category='Income';reason='confident';why='Money coming in.';}
+  else if(learned){category=learned.category;reason='confident';why='Learned rule: “'+learned.key+'” → '+learned.category+'.';}
+  else{
+   const splitTry=cashChargeSplit(r.amount,r.description);
+   const isPos=/pos|agent|withdraw|cash out|atm/i.test(r.description);
+   if(splitTry&&(isPos||r.amount%1000!==0)){
+    category='Cash Out';reason='guess';split=splitTry;
+    why=`Looks like ${fmt(splitTry.cash)} cash + ${fmt(splitTry.charge)} agent charge. Split into Cash Out + Fees.`;
+   }else{
+    const kw=KEYWORD_RULES.find(([re])=>re.test(r.description));
+    if(kw){category=kw[1];reason='confident';why='Matched a known merchant keyword.';}
+    else if(/transfer|trf/i.test(r.description)){
+     const peers=byMerchant[mk]||[];
+     const similar=peers.filter(p=>Math.abs(p.amount-r.amount)<=Math.max(500,r.amount*.4));
+     const hours=peers.map(p=>p.hour).filter(h=>h!=null);
+     const lunchy=hours.filter(h=>h>=11&&h<=16).length>=2;
+     if(peers.length>=3&&similar.length>=3){
+      category='Food';reason='guess';
+      why=`${peers.length} transfers to the same person${lunchy?' around lunchtime':''} — likely a small food vendor without a business account. Confirm and I will learn it.`;
+     }else{category='Transfer';reason='review';why='Transfer with no clear pattern yet.';}
+    }else if(isPos){category='Cash Out';reason='review';
+     why='POS debit — could be a purchase or cash withdrawal. Check before confirming.';}
+   }
+  }
+  if(isDup){reason='duplicate';why='Already in your entries (same date, amount and narration).';}
+  return{...r,category,reason,why,split,include:!isDup,originalCategory:category};
+ });
+}
+function renderImport(el){
+ el.innerHTML=subHead('Import Statement')+`
+  <div class="card" style="margin-bottom:12px">
+   <h3 style="margin-bottom:6px">How It Works</h3>
+   <div class="small soft">Export a CSV statement from your bank app (OPay, GTBank, Kuda and most others offer this), upload it here, review every guess, then confirm. Nothing is added without your say-so. PDF statements are not supported yet — CSV only.</div>
+  </div>
+  <button class="drop" id="dropBtn"><i class="fas fa-file-arrow-up"></i>
+   <div style="font-weight:800;color:var(--text)">Choose Statement CSV</div>
+   <div class="small">Date, narration and debit/credit columns are detected automatically.</div></button>
+  <input type="file" id="stmtFile" accept=".csv,text/csv,text/plain" class="hidden">
+  <div class="section-head"><h3>What The Parser Knows</h3></div>
+  <div class="card small soft" style="display:grid;gap:9px">
+   <div><b style="color:var(--text)">Agent Charges</b> — ₦2,100 / ₦5,100 style debits are read as round cash + ₦100 charge (₦200 above ₦5,000, ₦300 from ₦10,000) and split into Cash Out + Fees.</div>
+   <div><b style="color:var(--text)">Food Vendors</b> — repeated transfers to the same person at similar times are guessed as Food, flagged for review, then learned.</div>
+   <div><b style="color:var(--text)">Duplicates</b> — rows already in your entries are flagged and left unticked.</div>
+  </div>`;
+ bindBack();
+ $('dropBtn').onclick=()=>$('stmtFile').click();
+ $('stmtFile').onchange=e=>{
+  const file=e.target.files[0];if(!file)return;
+  const reader=new FileReader();
+  reader.onload=()=>{
+   const rows=rowsFromCSV(String(reader.result||''));
+   if(!rows.length){toast('No Transactions Found In That File');return;}
+   ui.importRows=categoriseImport(rows);
+   openScreen('importReview');
+  };
+  reader.readAsText(file);
+ };
+}
+function renderImportReview(el){
+ const rows=ui.importRows||[];
+ const counts={confident:0,guess:0,review:0,duplicate:0};
+ rows.forEach(r=>counts[r.reason]++);
+ const catOptions=sel=>[...new Set([...CATEGORIES,...state.entries.map(e=>e.category).filter(Boolean)])]
+  .map(c=>`<option value="${esc(c)}" ${c===sel?'selected':''}>${esc(c)}</option>`).join('');
+ el.innerHTML=subHead('Review Import')+`
+  <div class="tiles" style="margin-bottom:12px">
+   <div class="tile tint-blue"><div class="lab">Rows Found</div><div class="val num">${rows.length}</div></div>
+   <div class="tile tint-gold"><div class="lab">Need Your Eye</div><div class="val num">${counts.guess+counts.review}</div></div>
+  </div>
+  <div class="small soft" style="margin-bottom:12px">${counts.confident} Confident · ${counts.guess} Guesses · ${counts.review} Need Review · ${counts.duplicate} Duplicates. Correcting a category teaches a rule for next time.</div>
+  <div style="display:flex;gap:8px;margin-bottom:12px">
+   <button class="btn btn-secondary" id="tickAllBtn" style="margin-top:0">Tick All New</button>
+   <button class="btn btn-secondary" id="untickBtn" style="margin-top:0">Untick All</button></div>
+  <div class="card">${rows.map((r,i)=>`
+   <div class="import-row"><div class="import-top">
+    <input type="checkbox" data-inc="${i}" ${r.include?'checked':''}>
+    <div style="flex:1;min-width:0">
+     <div class="import-desc">${esc(r.description)}</div>
+     <div class="import-meta">${niceDate(r.date)}${r.hour!=null?' · '+String(r.hour).padStart(2,'0')+':00':''} · ${r.type}</div>
     </div>
-
-    <div class="seg-control" id="periodControl">
-      <button type="button" data-v="month" class="${ui.viewPeriod==='month'?'active':''}">Month</button>
-      <button type="button" data-v="week"  class="${ui.viewPeriod==='week'?'active':''}">Week</button>
-      <button type="button" data-v="day"   class="${ui.viewPeriod==='day'?'active':''}">Day</button>
-    </div>
-
-    <div id="periodJump"></div>
-  `);
-
-  function renderJump(){
-    const box = document.getElementById('periodJump');
-    if(ui.viewPeriod === 'month'){
-      box.innerHTML = `
-        <div class="form-group" style="text-align:center;margin:16px 0 6px">
-          <div style="display:flex;align-items:center;justify-content:center;gap:14px;margin-bottom:14px">
-            <button type="button" class="nav-btn" id="pkPrev" style="width:36px;height:36px;border-radius:12px;border:none;background:var(--card-2)">‹</button>
-            <strong style="font-family:Sora;font-size:1.05rem">${ui.year}</strong>
-            <button type="button" class="nav-btn" id="pkNext" style="width:36px;height:36px;border-radius:12px;border:none;background:var(--card-2)">›</button>
-          </div>
-          <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px">
-            ${MONTHS.map((m,i) => `
-              <button type="button" class="sort-chip ${i===ui.month?'active':''}" data-jm="${i}"
-                style="border:1px solid var(--line);background:var(--card);padding:12px 0;border-radius:12px;font-weight:700;font-size:.8rem;color:${i===ui.month?'#fff':'var(--text)'};${i===ui.month?'background:var(--accent);border-color:var(--accent);':''}">
-                ${m.slice(0,3)}
-              </button>
-            `).join('')}
-          </div>
-        </div>`;
-      document.getElementById('pkPrev').onclick = () => { ui.year--; renderJump(); };
-      document.getElementById('pkNext').onclick = () => { ui.year++; renderJump(); };
-      box.querySelectorAll('[data-jm]').forEach(b => {
-        b.onclick = () => {
-          ui.month = Number(b.dataset.jm);
-          closeModal();
-          render();
-        };
-      });
-    } else if(ui.viewPeriod === 'week'){
-      const start = startOfWeek(ui.weekAnchor);
-      const end = new Date(start); end.setDate(start.getDate()+6);
-      box.innerHTML = `
-        <div class="form-group" style="text-align:center;margin:16px 0">
-          <div style="font-family:Sora;font-weight:700;font-size:1rem;margin-bottom:12px">
-            ${start.toLocaleDateString('en-GB',{day:'numeric',month:'short'})} – ${end.toLocaleDateString('en-GB',{day:'numeric',month:'short', year:'numeric'})}
-          </div>
-          <div style="display:flex;gap:10px;justify-content:center">
-            <button type="button" class="btn btn-secondary" id="wkPrev" style="width:auto;padding:10px 22px;margin:0">‹ Prev week</button>
-            <button type="button" class="btn btn-secondary" id="wkNext" style="width:auto;padding:10px 22px;margin:0">Next week ›</button>
-          </div>
-        </div>`;
-      document.getElementById('wkPrev').onclick = () => { ui.weekAnchor.setDate(ui.weekAnchor.getDate()-7); renderJump(); };
-      document.getElementById('wkNext').onclick = () => { ui.weekAnchor.setDate(ui.weekAnchor.getDate()+7); renderJump(); };
-    } else {
-      const d = ui.dayAnchor;
-      box.innerHTML = `
-        <div class="form-group" style="text-align:center;margin:16px 0">
-          <div style="font-family:Sora;font-weight:700;font-size:1rem;margin-bottom:12px">
-            ${d.toLocaleDateString('en-GB',{weekday:'long', day:'numeric',month:'long', year:'numeric'})}
-          </div>
-          <div style="display:flex;gap:10px;justify-content:center">
-            <button type="button" class="btn btn-secondary" id="dyPrev" style="width:auto;padding:10px 22px;margin:0">‹ Prev day</button>
-            <button type="button" class="btn btn-secondary" id="dyNext" style="width:auto;padding:10px 22px;margin:0">Next day ›</button>
-          </div>
-        </div>`;
-      document.getElementById('dyPrev').onclick = () => { ui.dayAnchor.setDate(ui.dayAnchor.getDate()-1); renderJump(); };
-      document.getElementById('dyNext').onclick = () => { ui.dayAnchor.setDate(ui.dayAnchor.getDate()+1); renderJump(); };
+    <div style="text-align:right"><div class="num" style="font-weight:700">${r.type==='Income'?'+':'-'}${fmt(r.amount)}</div>
+     <span class="reason ${r.reason}">${{confident:'Confident',guess:'Guess',review:'Needs Review',duplicate:'Duplicate'}[r.reason]}</span></div>
+   </div>
+   <div class="import-why">${esc(r.why)}</div>
+   <div class="import-controls">
+    <select data-cat="${i}">${catOptions(r.category)}</select>
+    ${r.split?`<label class="small" style="display:flex;gap:6px;align-items:center"><input type="checkbox" data-split="${i}" checked style="width:17px;height:17px;accent-color:var(--blue)"> Split Fee</label>`:''}
+   </div></div>`).join('')}</div>
+  <button class="btn btn-primary" id="confirmImportBtn" style="position:sticky;bottom:104px">Confirm Import</button>`;
+ bindBack();
+ el.querySelectorAll('[data-inc]').forEach(cb=>cb.onchange=()=>rows[Number(cb.dataset.inc)].include=cb.checked);
+ el.querySelectorAll('[data-cat]').forEach(sel=>sel.onchange=()=>rows[Number(sel.dataset.cat)].category=sel.value);
+ el.querySelectorAll('[data-split]').forEach(cb=>cb.onchange=()=>rows[Number(cb.dataset.split)].splitOff=!cb.checked);
+ $('tickAllBtn').onclick=()=>{rows.forEach(r=>r.include=r.reason!=='duplicate');render();};
+ $('untickBtn').onclick=()=>{rows.forEach(r=>r.include=false);render();};
+ $('confirmImportBtn').onclick=()=>{
+  const chosen=rows.filter(r=>r.include);
+  if(!chosen.length){toast('Nothing Ticked To Import');return;}
+  let added=0,learned=0;
+  chosen.forEach(r=>{
+   if(r.split&&!r.splitOff&&r.category==='Cash Out'){
+    state.entries.unshift({id:uid(),date:r.date,type:'Expense',category:'Cash Out',
+     description:r.description,amount:r.split.cash,recurring:false});
+    state.entries.unshift({id:uid(),date:r.date,type:'Expense',category:'Fees',
+     description:'Agent Charge',amount:r.split.charge,recurring:false});
+    added+=2;
+   }else{
+    state.entries.unshift({id:uid(),date:r.date,type:r.type,category:r.category,
+     description:r.description,amount:r.amount,recurring:false});
+    added++;
+   }
+   /* Learn from corrections and confirmed pattern guesses */
+   const corrected=r.category!==r.originalCategory;
+   const patternGuess=r.reason==='guess'&&r.category==='Food';
+   if(corrected||patternGuess){
+    const key=merchantKey(r.description);
+    if(key&&key.length>=3&&!state.rules.some(rule=>rule.key===key)){
+     state.rules.push({key,category:r.category});learned++;
     }
-  }
-
-  modal.querySelectorAll('#periodControl button').forEach(b => {
-    b.onclick = () => {
-      ui.viewPeriod = b.dataset.v;
-      ui.visibleBudgetLimit = 8;
-      modal.querySelectorAll('#periodControl button').forEach(x =>
-        x.classList.toggle('active', x.dataset.v === ui.viewPeriod));
-      renderJump();
-    };
+   }
   });
-
-  // Close = apply and rerender
-  const close = modal.querySelector('.close-x');
-  const orig = close.onclick;
-  close.onclick = () => { orig(); render(); };
-
-  renderJump();
+  saveState();ui.importRows=null;ui.screen=null;ui.tab='budget';render();
+  toast(`Imported ${added} Entr${added===1?'y':'ies'}${learned?' · '+learned+' Rule'+(learned===1?'':'s')+' Learned':''}`);
+ };
 }
-  
-/* ============================================================
-   SETTINGS MODAL
-   ============================================================ */
-function openSettingsModal(){
-  const lastB = settings.lastBudgetSync ? new Date(settings.lastBudgetSync).toLocaleString() : 'Never';
-  const lastS = settings.lastSavingsSync ? new Date(settings.lastSavingsSync).toLocaleString() : 'Never';
-
-  openModal(`
-    <div class="modal-header">
-      <h2>Settings</h2>
-      <button class="close-x">&times;</button>
-    </div>
-
-    <!-- Drive: Budget -->
-    <div class="settings-block">
-      <h4><i class="fas fa-wallet" style="color:var(--blue);margin-right:6px"></i> Budget data</h4>
-      <div class="blk-sub">Sync your entries to Google Drive</div>
-      <div class="drive-actions">
-        <button id="driveConnectB"><i class="fas fa-plug"></i>Connect</button>
-        <button id="drivePushB"><i class="fas fa-cloud-upload-alt"></i>Push</button>
-        <button id="drivePullB"><i class="fas fa-cloud-download-alt"></i>Pull</button>
-      </div>
-      <div class="sync-line"><i class="far fa-clock"></i> Last sync: ${esc(lastB)}</div>
-    </div>
-
-    <!-- Drive: Savings -->
-    <div class="settings-block">
-      <h4><i class="fas fa-piggy-bank" style="color:var(--emerald);margin-right:6px"></i> Savings data</h4>
-      <div class="blk-sub">Sync your savings ledger to Google Drive</div>
-      <div class="drive-actions">
-        <button id="driveConnectS"><i class="fas fa-plug"></i>Connect</button>
-        <button id="drivePushS"><i class="fas fa-cloud-upload-alt"></i>Push</button>
-        <button id="drivePullS"><i class="fas fa-cloud-download-alt"></i>Pull</button>
-      </div>
-      <div class="sync-line"><i class="far fa-clock"></i> Last sync: ${esc(lastS)}</div>
-    </div>
-
-    <!-- Client ID -->
-    <div class="settings-block">
-      <h4>Google OAuth Client ID</h4>
-      <div class="blk-sub">Reuses your CjayNotes client. Paste once per device.</div>
-      <div class="form-group" style="margin-bottom:8px">
-        <input type="text" id="clientIdInput" placeholder="xxxxx.apps.googleusercontent.com" value="${esc(localStorage.getItem(CLIENT_KEY)||'')}">
-      </div>
-      <button type="button" class="btn btn-secondary" id="saveClientBtn" style="margin-top:0">Save Client ID</button>
-    </div>
-
-       <!-- Theme -->
-    <div class="settings-block">
-      <h4>Savings theme</h4>
-      <div class="blk-sub">Terracotta is default. Teal+Peach is a hidden surprise.</div>
-      <div class="theme-picker">
-        <button type="button" class="${!settings.plum?'active':''}" data-theme-pick="emerald">
-          <span class="swatch emerald"></span>
-          Terracotta
-        </button>
-        <button type="button" class="${settings.plum?'active':''}" data-theme-pick="plum">
-          <span class="swatch plum"></span>
-          Teal+Peach
-        </button>
-      </div>
-    </div>
-    
-    <!-- Recurring templates -->
-    <div class="settings-block">
-      <h4>Recurring templates</h4>
-      <div class="blk-sub">Manage saved recurring entries</div>
-      <button type="button" class="btn btn-secondary" id="recurringSettingsBtn" style="margin-top:0">
-        <i class="fas fa-sync-alt"></i> Open recurring manager
-      </button>
-    </div>
-    
-    <!-- Backup -->
-    <div class="settings-block">
-      <h4>Local backup</h4>
-      <div class="blk-sub">Export a JSON file, or import from one</div>
-      <div style="display:flex;gap:8px">
-        <button type="button" class="btn btn-secondary" id="exportBtn" style="margin-top:0">
-          <i class="fas fa-download"></i> Export
-        </button>
-        <button type="button" class="btn btn-secondary" id="importBtn" style="margin-top:0">
-          <i class="fas fa-upload"></i> Import
-        </button>
-      </div>
-      <input type="file" id="importFile" accept="application/json,.json" class="hidden">
-    </div>
-
-       <!-- Print -->
-    <div class="settings-block">
-      <h4>Statements</h4>
-      <div class="blk-sub">Generate a PDF statement for the current month</div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap">
-        <button type="button" class="btn btn-secondary" id="printBtn" style="margin-top:0;flex:1;min-width:140px">
-          <i class="fas fa-file-pdf"></i> Budget statement
-        </button>
-        <button type="button" class="btn btn-secondary" id="printSavingsBtn" style="margin-top:0;flex:1;min-width:140px">
-          <i class="fas fa-file-pdf"></i> Savings statement
-        </button>
-      </div>
-    </div>
-
-    <!-- Danger zone -->
-    <div class="danger-zone">
-      <h4>Danger zone</h4>
-      <div class="blk-sub">This cannot be undone</div>
-      <button type="button" class="btn btn-danger" id="clearAllBtn" style="margin-top:0">
-        Clear all data
-      </button>
-    </div>
-
-    <div style="text-align:center;color:var(--muted);font-size:.72rem;margin-top:16px">
-      CjayBudgets · v1.0
-    </div>
-  `);
-
-  // Client ID
-  document.getElementById('saveClientBtn').onclick = async () => {
-    const v = document.getElementById('clientIdInput').value.trim();
-    if(v) localStorage.setItem(CLIENT_KEY, v);
-    else localStorage.removeItem(CLIENT_KEY);
-    gapiReady = false; tokenClient = null; accessToken = null;
-    toast('Client ID saved');
-    initDrive();
-  };
-
-  // Drive buttons
-  document.getElementById('driveConnectB').onclick = driveConnect;
-  document.getElementById('driveConnectS').onclick = driveConnect;
-  document.getElementById('drivePushB').onclick    = () => drivePush('budget');
-  document.getElementById('drivePushS').onclick    = () => drivePush('savings');
-  document.getElementById('drivePullB').onclick    = () => drivePull('budget');
-  document.getElementById('drivePullS').onclick    = () => drivePull('savings');
-
-  // Theme picker
-  modal.querySelectorAll('[data-theme-pick]').forEach(btn => {
-    btn.onclick = () => {
-      settings.plum = btn.dataset.themePick === 'plum';
-      saveState();
-      applyTheme();
-      modal.querySelectorAll('[data-theme-pick]').forEach(b =>
-        b.classList.toggle('active', b.dataset.themePick === (settings.plum?'plum':'emerald')));
-      toast(settings.plum ? 'Plum theme enabled' : 'Emerald theme enabled');
-    };
-  });
-
-  // Recurring templates
-  const recurBtn = document.getElementById('recurringSettingsBtn');
-  if(recurBtn){
-    recurBtn.onclick = () => {
-      closeModal();
-      setTimeout(openRecurringModal, 100);
-    };
-  }
-  // Export
-  document.getElementById('exportBtn').onclick = () => {
-    const blob = new Blob([JSON.stringify({
-      entries: state.entries, savings: state.savings,
-      exportedAt: new Date().toISOString()
-    }, null, 2)], {type:'application/json'});
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'cjay-budgets-backup-' + todayISO() + '.json';
-    document.body.appendChild(a); a.click(); a.remove();
-    URL.revokeObjectURL(url);
-    toast('Backup downloaded');
-  };
-
-  // Import
-  document.getElementById('importBtn').onclick = () => document.getElementById('importFile').click();
-  document.getElementById('importFile').onchange = (e) => {
-    const file = e.target.files[0]; if(!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      try{
-        const p = JSON.parse(reader.result);
-        if(!p.entries && !p.savings) throw new Error('Bad file');
-        if(confirm('Replace all local data with this backup?')){
-          state.entries = Array.isArray(p.entries) ? p.entries : [];
-          state.savings = Array.isArray(p.savings) ? p.savings : [];
-          saveState(); closeModal(); render();
-          toast('Backup imported');
-        }
-      }catch(err){ toast('Invalid backup file'); }
-    };
-    reader.readAsText(file);
-  };
-   
-  // Print — budget statement
-  document.getElementById('printBtn').onclick = () => {
-    closeModal();
-    const pv = document.getElementById('printView');
-    pv.className = 'print-view';
-    buildPrintView(ui.year, ui.month);
-    setTimeout(() => window.print(), 300);
-  };
-
-  // Print — savings statement
-  document.getElementById('printSavingsBtn').onclick = () => {
-    closeModal();
-    buildSavingsStatement(ui.year, ui.month);
-    setTimeout(() => window.print(), 300);
-  };
-
-  // Clear
-  document.getElementById('clearAllBtn').onclick = () => {
-    if(!confirm('Delete ALL entries and savings? This cannot be undone.')) return;
-    state.entries = []; state.savings = [];
-    saveState(); closeModal(); render();
-    toast('All data cleared');
-  };
+/* ---------- Settings ---------- */
+function renderSettings(el){
+ const dark=document.documentElement.dataset.theme==='dark';
+ const lastB=settings.lastBudgetSync?new Date(settings.lastBudgetSync).toLocaleString():'Never';
+ const lastS=settings.lastSavingsSync?new Date(settings.lastSavingsSync).toLocaleString():'Never';
+ el.innerHTML=headerHtml()+`
+  <div class="section-head" style="margin-top:2px"><h3>Profile</h3></div>
+  <div class="card">
+   <div class="form-group" style="margin-bottom:4px"><label>Display Name</label>
+    <input id="displayNameInput" placeholder="What Should We Call You?" maxlength="30" value="${esc(state.displayName)}"></div>
+   <button class="btn btn-secondary" id="saveNameBtn">Save Name</button>
+   <div class="set-row"><span class="chip-icon" style="background:var(--blue-soft);color:var(--blue)"><i class="fas ${dark?'fa-sun':'fa-moon'}"></i></span>
+    <span><span class="row-title" style="display:block">Dark Mode</span><span class="row-sub">${dark?'On':'Off'}</span></span>
+    <span class="spacer"></span><label class="switch"><input type="checkbox" id="darkToggle" ${dark?'checked':''}><span class="switch-track"></span></label></div>
+  </div>
+  <div class="section-head"><h3>Money Tools</h3></div>
+  <div class="card list-card">
+   <button class="set-row" id="setBudgetRow"><span class="chip-icon" style="background:var(--blue-soft);color:var(--blue)"><i class="fas fa-layer-group"></i></span>
+    <span><span class="row-title" style="display:block">Monthly Budget &amp; Envelopes</span><span class="row-sub">${state.budget.enabled?fmt(state.budget.total)+' Per Month':'Not Set'}</span></span><i class="fas fa-chevron-right chev"></i></button>
+   <button class="set-row" id="setRecurringRow"><span class="chip-icon" style="background:var(--gold-soft);color:var(--gold)"><i class="fas fa-repeat"></i></span>
+    <span><span class="row-title" style="display:block">Recurring Templates</span><span class="row-sub">Manage Saved Recurring Entries</span></span><i class="fas fa-chevron-right chev"></i></button>
+   <button class="set-row" id="setImportRow"><span class="chip-icon" style="background:var(--green-soft);color:var(--green)"><i class="fas fa-file-import"></i></span>
+    <span><span class="row-title" style="display:block">Import Bank Statement</span><span class="row-sub">CSV Upload With Review</span></span><i class="fas fa-chevron-right chev"></i></button>
+  </div>
+  <div class="section-head"><h3>Learned Import Rules</h3></div>
+  <div class="card list-card">
+   ${state.rules.length?state.rules.map((r,i)=>`<div class="row">
+     <span class="row-main"><span class="row-title">“${esc(r.key)}”</span>
+     <span class="row-sub" style="display:block">Always Categorised As ${esc(r.category)}</span></span>
+     <button class="icon-btn" data-rule-del="${i}" title="Delete Rule"><i class="fas fa-trash"></i></button></div>`).join('')
+    :'<div class="empty"><div class="es-title">No Rules Yet</div>Correct a category during statement import and it will be remembered here.</div>'}
+  </div>
+  <div class="section-head"><h3>Google Drive Sync</h3></div>
+  <div class="card">
+   <div class="small soft" style="margin-bottom:12px">Optional backup to your own Drive. Budget last sync: ${esc(lastB)}. Savings last sync: ${esc(lastS)}.</div>
+   <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
+    <button class="btn btn-secondary" id="driveConnectBtn" style="margin-top:0">Connect</button>
+    <button class="btn btn-secondary" id="drivePushBtn" style="margin-top:0">Push</button>
+    <button class="btn btn-secondary" id="drivePullBtn" style="margin-top:0">Pull</button></div>
+   <div class="form-group" style="margin-top:14px"><label>Google OAuth Client ID</label>
+    <input id="clientIdInput" placeholder="xxxxx.apps.googleusercontent.com" value="${esc(localStorage.getItem(CLIENT_KEY)||'')}"></div>
+   <button class="btn btn-secondary" id="saveClientBtn">Save Client ID</button>
+  </div>
+  <div class="section-head"><h3>Backup &amp; Statements</h3></div>
+  <div class="card list-card">
+   <button class="set-row" id="exportBtn"><span class="chip-icon" style="background:var(--blue-soft);color:var(--blue)"><i class="fas fa-download"></i></span>
+    <span><span class="row-title" style="display:block">Export Backup</span><span class="row-sub">JSON File Of All Your Data</span></span><i class="fas fa-chevron-right chev"></i></button>
+   <button class="set-row" id="importBackupBtn"><span class="chip-icon" style="background:var(--gold-soft);color:var(--gold)"><i class="fas fa-upload"></i></span>
+    <span><span class="row-title" style="display:block">Import Backup</span><span class="row-sub">Restore From A JSON File</span></span><i class="fas fa-chevron-right chev"></i></button>
+   <button class="set-row" id="printBudgetBtn"><span class="chip-icon" style="background:var(--terra-soft);color:var(--terra)"><i class="fas fa-file-pdf"></i></span>
+    <span><span class="row-title" style="display:block">Budget Statement</span><span class="row-sub">Print ${MONTHS[ui.month]} ${ui.year}</span></span><i class="fas fa-chevron-right chev"></i></button>
+   <button class="set-row" id="printSavingsBtn"><span class="chip-icon" style="background:var(--green-soft);color:var(--green)"><i class="fas fa-file-pdf"></i></span>
+    <span><span class="row-title" style="display:block">Savings Statement</span><span class="row-sub">Print ${MONTHS[ui.month]} ${ui.year}</span></span><i class="fas fa-chevron-right chev"></i></button>
+  </div>
+  <input type="file" id="backupFile" accept="application/json,.json" class="hidden">
+  <div class="section-head"><h3>About</h3></div>
+  <div class="card">
+   <div style="font-weight:800;margin-bottom:2px">Built By Cjay</div>
+   <div class="small soft" style="margin-bottom:6px">Questions, feedback or a bug to report — reach out:</div>
+   <a class="contact-row" href="https://wa.me/2348109275985" target="_blank" rel="noopener">
+    <span class="chip-icon" style="background:var(--green-soft);color:var(--green)"><i class="fab fa-whatsapp"></i></span>
+    <span><span class="row-title" style="display:block">WhatsApp</span><span class="row-sub">+234 810 927 5985</span></span>
+    <i class="fas fa-arrow-up-right-from-square chev" style="margin-left:auto;color:var(--muted);font-size:12px"></i></a>
+   <a class="contact-row" href="mailto:only1cjay3@gmail.com">
+    <span class="chip-icon" style="background:var(--blue-soft);color:var(--blue)"><i class="fas fa-envelope"></i></span>
+    <span><span class="row-title" style="display:block">Email</span><span class="row-sub">only1cjay3@gmail.com</span></span>
+    <i class="fas fa-arrow-up-right-from-square chev" style="margin-left:auto;color:var(--muted);font-size:12px"></i></a>
+   <a class="contact-row" href="https://t.me/Only1Cjay" target="_blank" rel="noopener">
+    <span class="chip-icon" style="background:rgba(6,182,212,.13);color:#06b6d4"><i class="fab fa-telegram"></i></span>
+    <span><span class="row-title" style="display:block">Telegram</span><span class="row-sub">@Only1Cjay</span></span>
+    <i class="fas fa-arrow-up-right-from-square chev" style="margin-left:auto;color:var(--muted);font-size:12px"></i></a>
+   <a class="contact-row" href="https://github.com/Only1Cjay" target="_blank" rel="noopener">
+    <span class="chip-icon" style="background:var(--card2);color:var(--text)"><i class="fab fa-github"></i></span>
+    <span><span class="row-title" style="display:block">GitHub</span><span class="row-sub">Only1Cjay</span></span>
+    <i class="fas fa-arrow-up-right-from-square chev" style="margin-left:auto;color:var(--muted);font-size:12px"></i></a>
+  </div>
+  <div class="section-head"><h3>Danger Zone</h3></div>
+  <div class="card"><div class="small soft">Delete all entries, savings, goals and rules on this device. This cannot be undone.</div>
+   <button class="btn btn-danger" id="clearAllBtn">Clear All Data</button></div>
+  <div class="small muted" style="text-align:center;margin-top:18px">CjayBudgets · Refresh</div>`;
+ bindHeader();
+ $('saveNameBtn').onclick=()=>{state.displayName=$('displayNameInput').value.trim();
+  saveState();render();toast(state.displayName?'Nice To Meet You, '+state.displayName:'Name Cleared');};
+ $('darkToggle').onchange=e=>{const next=e.target.checked?'dark':'light';
+  document.documentElement.dataset.theme=next;
+  try{localStorage.setItem('cjay_budgets_theme',next);}catch(err){}render();};
+ $('setBudgetRow').onclick=()=>{ui.tab='budget';openScreen('categories');};
+ $('setRecurringRow').onclick=openRecurringModal;
+ $('setImportRow').onclick=()=>{ui.tab='budget';openScreen('import');};
+ el.querySelectorAll('[data-rule-del]').forEach(b=>b.onclick=()=>{
+  state.rules.splice(Number(b.dataset.ruleDel),1);saveState();render();toast('Rule Deleted');});
+ $('saveClientBtn').onclick=()=>{const v=$('clientIdInput').value.trim();
+  if(v)localStorage.setItem(CLIENT_KEY,v);else localStorage.removeItem(CLIENT_KEY);
+  gapiReady=false;tokenClient=null;accessToken=null;toast('Client ID Saved');initDrive();};
+ $('driveConnectBtn').onclick=driveConnect;
+ $('drivePushBtn').onclick=async()=>{await drivePush('budget');await drivePush('savings');render();};
+ $('drivePullBtn').onclick=()=>drivePull('budget');
+ $('exportBtn').onclick=()=>{
+  const blob=new Blob([JSON.stringify({entries:state.entries,savings:state.savings,
+   budget:state.budget,goal:state.goal,goals:state.goals,displayName:state.displayName,
+   rules:state.rules,subs:state.subs,exportedAt:new Date().toISOString()},null,2)],{type:'application/json'});
+  const url=URL.createObjectURL(blob);const a=document.createElement('a');
+  a.href=url;a.download='cjay-budgets-backup-'+todayISO()+'.json';
+  document.body.appendChild(a);a.click();a.remove();URL.revokeObjectURL(url);
+  toast('Backup Downloaded');};
+ $('importBackupBtn').onclick=()=>$('backupFile').click();
+ $('backupFile').onchange=e=>{const file=e.target.files[0];if(!file)return;
+  const reader=new FileReader();
+  reader.onload=()=>{try{const p=JSON.parse(reader.result);
+   if(!p.entries&&!p.savings)throw new Error('Bad file');
+   if(confirm('Replace all local data with this backup?')){
+    state.entries=Array.isArray(p.entries)?p.entries:[];
+    state.savings=Array.isArray(p.savings)?p.savings:[];
+    if(p.budget)state.budget=p.budget;
+    if(p.goal)state.goal=p.goal;
+    if(Array.isArray(p.goals))state.goals=p.goals;
+    if(typeof p.displayName==='string')state.displayName=p.displayName;
+    if(Array.isArray(p.rules))state.rules=p.rules;
+    if(p.subs)state.subs=p.subs;
+    saveState();render();toast('Backup Imported');}
+  }catch(err){toast('Invalid Backup File');}};
+  reader.readAsText(file);};
+ $('printBudgetBtn').onclick=()=>{buildPrintView(ui.year,ui.month);setTimeout(()=>window.print(),250);};
+ $('printSavingsBtn').onclick=()=>{buildSavingsStatement(ui.year,ui.month);setTimeout(()=>window.print(),250);};
+ $('clearAllBtn').onclick=()=>{
+  if(!confirm('Delete ALL entries, savings, goals and rules? This cannot be undone.'))return;
+  state.entries=[];state.savings=[];state.goals=[];state.rules=[];state.subs={};
+  state.goal={enabled:false,label:'',target:0};
+  saveState();render();toast('All Data Cleared');};
 }
-
-/* ============================================================
-   BUDGET SETTINGS MODAL (dedicated)
-   ============================================================ */
-function openBudgetSettingsModal(){
-  const isOn = state.budget.enabled;
-  const total = state.budget.total || '';
-  const envelopeCount = state.budget.envelopes.length;
-
-  openModal(`
-    <div class="modal-header">
-      <h2>Monthly Budget</h2>
-      <button class="close-x">&times;</button>
-    </div>
-
-    <div style="font-size:.85rem;color:var(--muted);line-height:1.55;margin-bottom:20px">
-      Set a total limit for the month, then optionally give each category its own envelope.
-    </div>
-
-    <!-- Master toggle -->
-    <div class="budget-toggle-row" style="border:1px solid var(--line);border-radius:16px;padding:14px 16px;margin-bottom:16px">
-      <div>
-        <div class="label" style="font-size:.95rem">Enable budget tracking</div>
-        <div class="sub">Shows a progress card on the Budget tab</div>
-      </div>
-      <label class="switch">
-        <input type="checkbox" id="budgetEnabledToggle" ${isOn ? 'checked' : ''}>
-        <span class="switch-track"></span>
-      </label>
-    </div>
-
-      <!-- Body (hidden when off) -->
-    <div id="budgetSettingsBody" class="${isOn ? '' : 'hidden'}">
-
-      <div class="form-group">
-        <label>Total monthly budget</label>
-        <div class="amount-wrap">
-          <span>${CURRENCY}</span>
-          <input type="number" id="budgetTotalInput" inputmode="decimal" placeholder="0" value="${total}">
-        </div>
-      </div>
-
-      <div class="form-group">
-        <label>Category envelopes <span style="text-transform:none;font-weight:500;color:var(--muted)">(optional)</span></label>
-        <button type="button" class="btn btn-secondary" id="manageEnvelopesBtn" style="margin-top:0">
-          <i class="fas fa-layer-group"></i>
-          ${envelopeCount > 0 ? `Manage ${envelopeCount} envelope${envelopeCount!==1?'s':''}` : 'Add category envelopes'}
-        </button>
-        <div class="budget-empty-note" style="margin-top:8px;padding:0">
-          ${envelopeCount > 0
-            ? 'Envelopes cap spending for individual categories.'
-            : 'Example: Food ₦10,000 · Data ₦5,000 · Transport ₦3,000'}
-        </div>
-      </div>
-    </div>
-
-    <button type="button" class="btn btn-primary" id="saveBudgetBtn" style="margin-top:20px">
-      Save budget
-    </button>
-  `);
-
-   // Bind toggle — auto-saves immediately so it persists even if modal closes without Save
-  const toggle = document.getElementById('budgetEnabledToggle');
-  const body = document.getElementById('budgetSettingsBody');
-  toggle.onchange = () => {
-    state.budget.enabled = toggle.checked;
-    saveState();
-    body.classList.toggle('hidden', !toggle.checked);
-    // Live-update the card behind the modal
-    render();
-  };
-
-  // Bind envelope manager
-  document.getElementById('manageEnvelopesBtn').onclick = () => {
-    // Save current total before opening envelope editor
-    const v = Number(document.getElementById('budgetTotalInput').value) || 0;
-    state.budget.total = v > 0 ? v : 0;
-    state.budget.enabled = toggle.checked;
-    saveState();
-    closeModal();
-    setTimeout(openEnvelopeEditor, 100);
-  };
-
-  // Bind save
-  document.getElementById('saveBudgetBtn').onclick = () => {
-    const v = Number(document.getElementById('budgetTotalInput').value) || 0;
-    state.budget.total = v > 0 ? v : 0;
-    state.budget.enabled = toggle.checked;
-    saveState();
-    closeModal();
-    render();
-    toast('Budget saved');
-  };
+/* ---------- Print statements (kept from v1, simplified) ---------- */
+function buildPrintView(year,month){
+ const list=monthEntries(year,month).sort((a,b)=>(a.date||'').localeCompare(b.date||''));
+ const inc=sumType(list,'Income'),out=sumType(list,'Expense');
+ $('printView').innerHTML=`<h1>CjayBudgets — ${MONTHS[month]} ${year}</h1>
+  <p>Money In: ${fmt(inc)} · Money Out: ${fmt(out)} · Net: ${fmt(inc-out)}</p>
+  <table><tr><th>Date</th><th>Description</th><th>Category</th><th>Amount</th></tr>
+  ${list.map(e=>`<tr><td>${niceDate(e.date)}</td><td>${esc(e.description||'')}</td><td>${esc(e.category||'')}</td>
+   <td>${e.type==='Income'?'+':'-'}${fmtC(e.amount)}</td></tr>`).join('')||'<tr><td colspan="4">No entries</td></tr>'}</table>`;
 }
-
-/* ============================================================
-   SUMMARY DETAIL MODAL (Income / Expenses drill-down)
-   ============================================================ */
-function openSummaryDetailModal(type, scope){
-  // type = 'Income' or 'Expense'
-  // scope = 'period' (default) or 'week'
-  const isIncome = type === 'Income';
-
-  let sourceEntries;
-  let periodLabel;
-
-  if(scope === 'week'){
-    // This week (Mon–Sun)
-    const now = new Date();
-    const dayOfWeek = now.getDay();
-    const daysFromMon = (dayOfWeek + 6) % 7;
-    const weekStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysFromMon);
-    const weekEnd = new Date(weekStart); weekEnd.setDate(weekStart.getDate() + 6); weekEnd.setHours(23, 59, 59);
-
-    sourceEntries = state.entries.filter(e => {
-      const d = parseDate(e.date);
-      return d && d >= weekStart && d <= weekEnd;
-    });
-
-    const startLabel = weekStart.toLocaleDateString('en-GB', {day:'numeric', month:'short'});
-    const endLabel = weekEnd.toLocaleDateString('en-GB', {day:'numeric', month:'short'});
-    periodLabel = `This Week · ${startLabel} – ${endLabel}`;
-  } else {
-    sourceEntries = entriesInPeriod();
-    periodLabel = periodLabelText();
-  }
-
-  const items = sourceEntries
-    .filter(e => e.type === type)
-    .sort((a,b) => (b.date||'').localeCompare(a.date||''));
-  const total = items.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
-
-  // Render each entry row (reuses the main list styles)
-  const rowsHtml = items.length
-    ? items.map(e => {
-        const amtSign = isIncome ? '+' : '-';
-        const cls = isIncome ? 'income' : 'expense';
-        const icon = isIncome ? 'arrow-down' : 'arrow-up';
-        return `<div class="entry-row ${cls}" data-detail-id="${e.id}">
-          <div class="er-icon"><i class="fas fa-${icon}"></i></div>
-          <div class="er-main">
-            <div class="er-desc">${esc(e.description || (isIncome ? 'Income' : 'Expense'))}</div>
-            <div class="er-cat">
-              ${esc(e.category || 'Uncategorized')}
-              ${e.recurring ? '<span class="recur-dot"></span>Recurring' : ''}
-            </div>
-          </div>
-          <div class="er-amt num">${amtSign}${fmtNaira(e.amount)}</div>
-        </div>`;
-      }).join('')
-    : `<div class="summary-modal-empty">No ${type.toLowerCase()} entries this period.</div>`;
-
-  // For expenses, embed the spending breakdown
-  let breakdownHtml = '';
-  if(!isIncome && items.length){
-    const totals = {};
-    items.forEach(e => {
-      const k = (e.category || 'Uncategorized').trim();
-      totals[k] = (totals[k] || 0) + (Number(e.amount) || 0);
-    });
-    const sorted = Object.entries(totals).sort((a,b)=>b[1]-a[1]);
-    const maxAmt = sorted[0][1];
-    const COLORS = ['#2e7dd1','#0e7a5a','#e0a526','#d3453f','#8b5cf6',
-                    '#06b6d4','#f97316','#ec4899','#84cc16','#6366f1'];
-
-    const breakdownRows = sorted.map(([cat, amt], i) => {
-      const pctWidth = (amt / maxAmt) * 100;
-      const pctOfTotal = Math.round((amt / total) * 100);
-      return `
-        <div class="bar-row">
-          <div class="bar-label">
-            <span class="bar-name">${esc(cat)} · ${pctOfTotal}%</span>
-            <span class="bar-amt num">${fmtNaira(amt)}</span>
-          </div>
-          <div class="bar-track">
-            <div class="bar-fill" style="width:${pctWidth}%;background:${COLORS[i % COLORS.length]}"></div>
-          </div>
-        </div>`;
-    }).join('');
-
-    breakdownHtml = `
-      <button type="button" class="summary-breakdown-toggle" id="breakdownToggle">
-        <i class="fas fa-chart-bar"></i> See spending breakdown
-      </button>
-      <div class="summary-breakdown-content" id="breakdownContent">
-        <div class="spend-bars-view">${breakdownRows}</div>
-      </div>
-    `;
-  }
-
-  openModal(`
-    <div class="modal-header">
-      <h2>${type} · ${esc(periodLabel)}</h2>
-      <button class="close-x">&times;</button>
-    </div>
-
-    <div class="summary-modal-total ${isIncome ? 'income' : 'expense'}">
-      <span class="smt-label">Total</span>
-      <span class="smt-value">${isIncome ? '+' : '-'}${fmtNaira(total)}</span>
-    </div>
-
-    <div class="summary-modal-section-label">Entries</div>
-    <div class="summary-modal-entries">${rowsHtml}</div>
-
-    ${breakdownHtml}
-  `);
-
-  // Tap an entry → open its detail modal
-  modal.querySelectorAll('[data-detail-id]').forEach(row => {
-    row.onclick = () => {
-      const id = row.dataset.detailId;
-      // Close this modal first, then open the entry detail
-      closeModal();
-      setTimeout(() => openEntryDetail(id), 100);
-    };
-  });
-
-  // Breakdown toggle (expenses only)
-  const breakdownBtn = document.getElementById('breakdownToggle');
-  if(breakdownBtn){
-    breakdownBtn.onclick = () => {
-      const content = document.getElementById('breakdownContent');
-      const expanded = content.classList.toggle('expanded');
-      breakdownBtn.innerHTML = expanded
-        ? '<i class="fas fa-chevron-up"></i> Hide breakdown'
-        : '<i class="fas fa-chart-bar"></i> See spending breakdown';
-    };
-  }
+function buildSavingsStatement(year,month){
+ const list=state.savings.filter(s=>{const d=parseDate(s.date);return d&&d.getFullYear()===year&&d.getMonth()===month;})
+  .sort((a,b)=>(a.date||'').localeCompare(b.date||''));
+ $('printView').innerHTML=`<h1>CjayBudgets Savings — ${MONTHS[month]} ${year}</h1>
+  <p>Total Saved (All Time): ${fmt(savingsTotal())}</p>
+  <table><tr><th>Date</th><th>Note</th><th>Type</th><th>Amount</th></tr>
+  ${list.map(s=>`<tr><td>${niceDate(s.date)}</td><td>${esc(s.note||'')}</td><td>${esc(s.type)}</td>
+   <td>${s.type==='deposit'?'+':'-'}${fmtC(s.amount)}</td></tr>`).join('')||'<tr><td colspan="4">No savings activity</td></tr>'}</table>`;
 }
-
-/* ============================================================
-   SAVINGS GOAL SETTINGS MODAL
-   ============================================================ */
-function openGoalSettingsModal(){
-  const isOn = state.goal.enabled;
-  const label = state.goal.label || '';
-  const target = state.goal.target || '';
-
-  openModal(`
-    <div class="modal-header">
-      <h2>Savings Goal</h2>
-      <button class="close-x">&times;</button>
-    </div>
-
-    <div style="font-size:.85rem;color:var(--muted);line-height:1.55;margin-bottom:20px">
-      Set a target amount and watch your progress fill up.
-    </div>
-
-    <div class="budget-toggle-row" style="border:1px solid var(--line);border-radius:16px;padding:14px 16px;margin-bottom:16px">
-      <div>
-        <div class="label" style="font-size:.95rem">Enable savings goal</div>
-        <div class="sub">Shows a goal card on the Savings tab</div>
-      </div>
-      <label class="switch">
-        <input type="checkbox" id="goalEnabledToggle" ${isOn ? 'checked' : ''}>
-        <span class="switch-track"></span>
-      </label>
-    </div>
-
-    <div id="goalSettingsBody" class="${isOn ? '' : 'hidden'}">
-
-      <div class="form-group">
-        <label>Goal name <span style="text-transform:none;font-weight:500;color:var(--muted)">(optional)</span></label>
-        <input type="text" id="goalLabelInput" placeholder="e.g. New Laptop" maxlength="40" value="${esc(label)}">
-      </div>
-
-      <div class="form-group">
-        <label>Target amount</label>
-        <div class="amount-wrap">
-          <span>${CURRENCY}</span>
-          <input type="number" id="goalTargetInput" inputmode="decimal" placeholder="0" value="${target}">
-        </div>
-      </div>
-    </div>
-
-    <button type="button" class="btn btn-primary" id="saveGoalBtn" style="margin-top:20px">
-      Save goal
-    </button>
-  `);
-
-  const toggle = document.getElementById('goalEnabledToggle');
-  const body = document.getElementById('goalSettingsBody');
-
-  toggle.onchange = () => {
-    state.goal.enabled = toggle.checked;
-    saveState();
-    body.classList.toggle('hidden', !toggle.checked);
-    renderSavings();
-  };
-
-  document.getElementById('saveGoalBtn').onclick = () => {
-    const labelVal = document.getElementById('goalLabelInput').value.trim();
-    const targetVal = Number(document.getElementById('goalTargetInput').value) || 0;
-
-    state.goal.enabled = toggle.checked;
-    state.goal.label = labelVal;
-    state.goal.target = targetVal;
-
-    saveState();
-    closeModal();
-    render();
-    toast('Goal saved');
-  };
-}
-
-/* ============================================================
-   DRIVE — INIT + AUTH
-   ============================================================ */
+/* ---------- Google Drive sync (same files/format as v1) ---------- */
 async function initDrive(){
-  const clientId = localStorage.getItem(CLIENT_KEY);
-  if(!clientId) return false;
-  if(gapiReady) return true;
-  if(typeof gapi === 'undefined' || typeof google === 'undefined'){
-    setTimeout(initDrive, 600);
-    return false;
-  }
-  try{
-    await new Promise(res => gapi.load('client', res));
-    await gapi.client.init({
-      discoveryDocs: ['https://www.googleapis.com/discovery/v1/apis/drive/v3/rest']
-    });
-    tokenClient = google.accounts.oauth2.initTokenClient({
-      client_id: clientId,
-      scope: 'https://www.googleapis.com/auth/drive.file',
-      callback: (resp) => {
-        const resolvers = tokenResolvers; tokenResolvers = [];
-        if(resp.access_token){
-          accessToken = resp.access_token;
-          gapi.client.setToken({ access_token: accessToken });
-          resolvers.forEach(r => r(accessToken));
-        } else {
-          resolvers.forEach(r => r(null));
-        }
-      }
-    });
-    gapiReady = true;
-    return true;
-  }catch(e){
-    console.warn('Drive init failed', e);
-    return false;
-  }
+ const clientId=localStorage.getItem(CLIENT_KEY);
+ if(!clientId||typeof gapi==='undefined'||typeof google==='undefined')return;
+ try{
+  await new Promise((res,rej)=>gapi.load('client',()=>res()));
+  await gapi.client.init({discoveryDocs:['https://www.googleapis.com/discovery/v1/apis/drive/v3/rest']});
+  tokenClient=google.accounts.oauth2.initTokenClient({client_id:clientId,
+   scope:'https://www.googleapis.com/auth/drive.file',
+   callback:resp=>{if(resp&&resp.access_token){accessToken=resp.access_token;
+     tokenResolvers.forEach(r=>r(accessToken));}else tokenResolvers.forEach(r=>r(null));
+    tokenResolvers=[];}});
+  gapiReady=true;
+ }catch(e){console.warn('Drive init failed',e);}
 }
-
 function ensureAccessToken(){
-  if(accessToken) return Promise.resolve(accessToken);
-  return new Promise(async (resolve, reject) => {
-    if(!localStorage.getItem(CLIENT_KEY)){ reject(new Error('no client')); return; }
-    if(!gapiReady){
-      const ok = await initDrive();
-      if(!ok){ reject(new Error('init failed')); return; }
-    }
-    tokenResolvers.push(tok => tok ? resolve(tok) : reject(new Error('auth failed')));
-    tokenClient.requestAccessToken();
-  });
+ return new Promise(async(resolve,reject)=>{
+  if(!localStorage.getItem(CLIENT_KEY)){reject(new Error('no client'));return;}
+  if(!gapiReady)await initDrive();
+  if(accessToken){resolve(accessToken);return;}
+  if(!tokenClient){reject(new Error('not ready'));return;}
+  tokenResolvers.push(t=>t?resolve(t):reject(new Error('auth failed')));
+  tokenClient.requestAccessToken({prompt:''});
+ });
 }
-
 async function driveConnect(){
-  try{
-    await ensureAccessToken();
-    toast('Drive connected');
-  }catch(e){ toast('Connection failed'); }
+ try{await ensureAccessToken();toast('Google Drive Connected');}
+ catch(e){toast('Add Your Client ID First, Then Connect');}
 }
-
-/* ============================================================
-   DRIVE — FOLDER + FILE HELPERS
-   ============================================================ */
-async function getRootFolder(){
-  const q = `mimeType='application/vnd.google-apps.folder' and name='${DRIVE_FOLDER}' and trashed=false`;
-  const res = await gapi.client.drive.files.list({ q, fields:'files(id,name)', spaces:'drive' });
-  if(res.result.files && res.result.files.length) return res.result.files[0].id;
-  const created = await gapi.client.drive.files.create({
-    resource: { name: DRIVE_FOLDER, mimeType: 'application/vnd.google-apps.folder' },
-    fields: 'id'
-  });
-  return created.result.id;
+async function driveApi(path,options){
+ const token=await ensureAccessToken();
+ const res=await fetch('https://www.googleapis.com/drive/v3/'+path,
+  {...(options||{}),headers:{Authorization:'Bearer '+token,...((options||{}).headers||{})}});
+ if(!res.ok)throw new Error('Drive '+res.status);
+ return res;
 }
-
-async function getSubFolder(parentId, name){
-  const q = `'${parentId}' in parents and mimeType='application/vnd.google-apps.folder' and name='${name}' and trashed=false`;
-  const res = await gapi.client.drive.files.list({ q, fields:'files(id,name)', spaces:'drive' });
-  if(res.result.files && res.result.files.length) return res.result.files[0].id;
-  const created = await gapi.client.drive.files.create({
-    resource: { name, mimeType:'application/vnd.google-apps.folder', parents:[parentId] },
-    fields: 'id'
-  });
-  return created.result.id;
+async function findOrCreateFolder(name,parentId){
+ const q=`name='${name}' and mimeType='application/vnd.google-apps.folder' and trashed=false`+(parentId?` and '${parentId}' in parents`:'');
+ const res=await driveApi('files?q='+encodeURIComponent(q)+'&fields=files(id,name)');
+ const data=await res.json();
+ if(data.files&&data.files.length)return data.files[0].id;
+ const create=await driveApi('files',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({name,mimeType:'application/vnd.google-apps.folder',parents:parentId?[parentId]:undefined})});
+ return (await create.json()).id;
 }
-
-async function findFile(parentId, name){
-  const q = `'${parentId}' in parents and name='${name}' and trashed=false`;
-  const res = await gapi.client.drive.files.list({ q, fields:'files(id,name,modifiedTime)', spaces:'drive' });
-  return (res.result.files && res.result.files[0]) || null;
-}
-
 async function getFullPath(kind){
-  const root = await getRootFolder();
-  const sub = await getSubFolder(root, kind);   // 'budget' or 'savings'
-  const fileName = kind === 'budget' ? 'cjay-budget.json' : 'cjay-savings.json';
-  return { folderId: sub, fileName };
+ const root=await findOrCreateFolder(DRIVE_FOLDER,null);
+ const sub=await findOrCreateFolder(kind,root);
+ return{folderId:sub,fileName:kind==='budget'?'cjay-budget.json':'cjay-savings.json'};
 }
-
-/* ============================================================
-   DRIVE — PUSH
-   ============================================================ */
+async function findDriveFile(folderId,fileName){
+ const q=`name='${fileName}' and '${folderId}' in parents and trashed=false`;
+ const res=await driveApi('files?q='+encodeURIComponent(q)+'&fields=files(id,name,modifiedTime)');
+ const data=await res.json();
+ return data.files&&data.files.length?data.files[0]:null;
+}
 async function drivePush(kind){
-  try{
-    await ensureAccessToken();
-    const { folderId, fileName } = await getFullPath(kind);
-    const existing = await findFile(folderId, fileName);
-
-    const payload = kind === 'budget'
-      ? { entries: state.entries }
-      : { savings: state.savings };
-    payload.pushedAt = new Date().toISOString();
-
-    const body = JSON.stringify(payload);
-
-    if(existing){
-      await gapi.client.request({
-        path: `/upload/drive/v3/files/${existing.id}`,
-        method: 'PATCH',
-        params: { uploadType: 'media' },
-        body
-      });
-    } else {
-      const form = new FormData();
-      form.append('metadata', new Blob(
-        [JSON.stringify({ name: fileName, mimeType:'application/json', parents:[folderId] })],
-        {type:'application/json'}
-      ));
-      form.append('file', new Blob([body], {type:'application/json'}));
-      await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
-        method: 'POST',
-        headers: { Authorization: 'Bearer ' + accessToken },
-        body: form
-      });
-    }
-
-    const stamp = new Date().toISOString();
-    if(kind === 'budget') settings.lastBudgetSync = stamp;
-    else settings.lastSavingsSync = stamp;
-    saveState();
-    toast(kind === 'budget' ? 'Budget pushed to Drive' : 'Savings pushed to Drive');
-  }catch(e){
-    console.warn(e);
-    toast('Push failed');
-  }
+ try{
+  const{folderId,fileName}=await getFullPath(kind);
+  const existing=await findDriveFile(folderId,fileName);
+  const payload=kind==='budget'?{entries:state.entries}:{savings:state.savings};
+  const boundary='cjaybudgets-boundary';
+  const metadata=existing?{name:fileName}:{name:fileName,mimeType:'application/json',parents:[folderId]};
+  const body='--'+boundary+'\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n'
+   +JSON.stringify(metadata)+'\r\n--'+boundary+'\r\nContent-Type: application/json\r\n\r\n'
+   +JSON.stringify(payload)+'\r\n--'+boundary+'--';
+  const token=await ensureAccessToken();
+  const url=existing
+   ?'https://www.googleapis.com/upload/drive/v3/files/'+existing.id+'?uploadType=multipart'
+   :'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart';
+  const res=await fetch(url,{method:existing?'PATCH':'POST',
+   headers:{Authorization:'Bearer '+token,'Content-Type':'multipart/related; boundary='+boundary},body});
+  if(!res.ok)throw new Error('Upload '+res.status);
+  if(kind==='budget')settings.lastBudgetSync=new Date().toISOString();
+  else settings.lastSavingsSync=new Date().toISOString();
+  saveState();toast(titleCase(kind)+' Pushed To Drive');
+ }catch(e){console.warn(e);toast('Drive Push Failed — Check Connection');}
 }
-
-/* ============================================================
-   DRIVE — PULL
-   ============================================================ */
 async function drivePull(kind){
-  try{
-    await ensureAccessToken();
-    const { folderId, fileName } = await getFullPath(kind);
-    const existing = await findFile(folderId, fileName);
-    if(!existing){ toast('No backup found on Drive'); return; }
-
-    const res = await fetch(
-      `https://www.googleapis.com/drive/v3/files/${existing.id}?alt=media`,
-      { headers: { Authorization: 'Bearer ' + accessToken } }
-    );
-    if(!res.ok){ toast('Pull failed'); return; }
-    let cloud;
-    try{ cloud = await res.json(); }catch(e){ toast('Backup is corrupt'); return; }
-
-    if(kind === 'budget' && !Array.isArray(cloud.entries)){ toast('No budget data found'); return; }
-    if(kind === 'savings' && !Array.isArray(cloud.savings)){ toast('No savings data found'); return; }
-
-    openRestoreModal(kind, cloud, existing.modifiedTime);
-  }catch(e){
-    console.warn(e);
-    toast('Pull failed');
-  }
+ try{
+  const{folderId,fileName}=await getFullPath(kind);
+  const existing=await findDriveFile(folderId,fileName);
+  if(!existing){toast('No '+titleCase(kind)+' Backup Found In Drive');return;}
+  const res=await driveApi('files/'+existing.id+'?alt=media');
+  const cloud=await res.json();
+  const isBudget=kind==='budget';
+  const cloudList=isBudget?cloud.entries:cloud.savings;
+  if(!Array.isArray(cloudList)){toast('No Data Found In Drive File');return;}
+  const localList=isBudget?state.entries:state.savings;
+  openModal(`<div class="modal-header"><h2>Restore ${titleCase(kind)} From Drive</h2><button class="close-x">&times;</button></div>
+   <div class="small soft" style="margin-bottom:14px">Drive has ${cloudList.length} item${cloudList.length===1?'':'s'}; this device has ${localList.length}. Merge keeps both and removes duplicates by ID.</div>
+   <button class="btn btn-primary" id="mergeBtn">Merge With Local Data</button>
+   <button class="btn btn-danger" id="replaceBtn">Replace Local Data</button>`);
+  $('mergeBtn').onclick=()=>{
+   const ids=new Set(localList.map(x=>x.id));
+   cloudList.forEach(x=>{if(x&&x.id&&!ids.has(x.id))localList.push(x);});
+   saveState();closeModal();render();toast('Merged From Drive');};
+  $('replaceBtn').onclick=()=>{
+   if(isBudget)state.entries=cloudList;else state.savings=cloudList;
+   saveState();closeModal();render();toast('Restored From Drive');};
+ }catch(e){console.warn(e);toast('Drive Pull Failed — Check Connection');}
 }
-
-function openRestoreModal(kind, cloud, modifiedTime){
-  const isBudget = kind === 'budget';
-  const cloudCount = isBudget ? cloud.entries.length : cloud.savings.length;
-  const localCount = isBudget ? state.entries.length : state.savings.length;
-  const when = modifiedTime ? new Date(modifiedTime).toLocaleString() : 'unknown';
-
-  openModal(`
-    <div class="modal-header">
-      <h2>Restore ${isBudget ? 'Budget' : 'Savings'}</h2>
-      <button class="close-x">&times;</button>
-    </div>
-
-    <div style="background:var(--card-2);border-radius:16px;padding:16px;margin-bottom:16px;font-size:.85rem;line-height:1.6;color:var(--text-soft)">
-      <div style="margin-bottom:8px">Cloud backup from <strong>${esc(when)}</strong></div>
-      <div><strong>${cloudCount}</strong> item${cloudCount!==1?'s':''} in cloud</div>
-      <div><strong>${localCount}</strong> item${localCount!==1?'s':''} on this device</div>
-    </div>
-
-    <button type="button" class="btn btn-primary" id="mergeBtn" style="margin-bottom:8px">
-      Merge
-    </button>
-    <button type="button" class="btn btn-danger" id="replaceBtn">Replace</button>
-  `);
-
-  document.getElementById('mergeBtn').onclick = () => {
-    if(isBudget) mergeBudget(cloud.entries);
-    else mergeSavings(cloud.savings);
-    const stamp = new Date().toISOString();
-    if(isBudget) settings.lastBudgetSync = stamp; else settings.lastSavingsSync = stamp;
-    saveState(); closeModal(); render();
-    toast('Merged from Drive');
-  };
-  document.getElementById('replaceBtn').onclick = () => {
-    if(!confirm('Replace all local data with the cloud backup?')) return;
-    if(isBudget) state.entries = cloud.entries;
-    else state.savings = cloud.savings;
-    const stamp = new Date().toISOString();
-    if(isBudget) settings.lastBudgetSync = stamp; else settings.lastSavingsSync = stamp;
-    saveState(); closeModal(); render();
-    toast('Restored from Drive');
-  };
+/* ---------- First launch / view-only / boot ---------- */
+function maybeOnboard(){
+ if(state.displayName||ui.viewOnly)return;
+ if(state.entries.length||state.savings.length)return;
+ openModal(`<div class="modal-header"><h2>Welcome To CjayBudgets</h2></div>
+  <div class="small soft" style="margin-bottom:14px">What should we call you?</div>
+  <div class="form-group"><label>Display Name</label>
+   <input id="onboardName" placeholder="Your Name" maxlength="30"></div>
+  <button class="btn btn-primary" id="onboardSaveBtn">Get Started</button>
+  <button class="btn btn-secondary" id="onboardSkipBtn">Skip For Now</button>`);
+ $('onboardSaveBtn').onclick=()=>{
+  state.displayName=$('onboardName').value.trim();saveState();closeModal();render();
+  if(state.displayName)toast('Lovely To Meet You, '+state.displayName);};
+ $('onboardSkipBtn').onclick=closeModal;
 }
-
-function mergeBudget(cloudEntries){
-  const ids = new Set(state.entries.map(e => e.id));
-  cloudEntries.forEach(e => {
-    if(e && e.id && !ids.has(e.id)) state.entries.push(e);
-  });
+function render(){
+ document.body.dataset.tab=ui.tab;
+ document.querySelectorAll('#bottomNav button').forEach(b=>
+  b.classList.toggle('active',b.dataset.tab===ui.tab&&!ui.screen));
+ const el=$('screen');
+ if(ui.screen==='allEntries')renderAllEntries(el);
+ else if(ui.screen==='categories')renderCategories(el);
+ else if(ui.screen==='import')renderImport(el);
+ else if(ui.screen==='importReview')renderImportReview(el);
+ else if(ui.tab==='budget')renderBudgetHome(el);
+ else if(ui.tab==='savings')renderSavings(el);
+ else if(ui.tab==='stats')renderStats(el);
+ else renderSettings(el);
+ renderFab();
 }
-function mergeSavings(cloudSavings){
-  const ids = new Set(state.savings.map(s => s.id));
-  cloudSavings.forEach(s => {
-    if(s && s.id && !ids.has(s.id)) state.savings.push(s);
-  });
-}
-
-/* ============================================================
-   PRINT VIEW
-   ============================================================ */
-function buildPrintView(year, month){
-  const monthEntries = state.entries.filter(e => {
-    const d = parseDate(e.date);
-    return d && d.getFullYear() === year && d.getMonth() === month;
-  }).sort((a,b)=>(a.date||'').localeCompare(b.date||''));
-
-  const monthSavings = state.savings.filter(s => {
-    const d = parseDate(s.date);
-    return d && d.getFullYear() === year && d.getMonth() === month;
-  }).sort((a,b)=>(a.date||'').localeCompare(b.date||''));
-
-  const income  = monthEntries.filter(e=>e.type==='Income').reduce((s,e)=>s+(Number(e.amount)||0),0);
-  const expense = monthEntries.filter(e=>e.type==='Expense').reduce((s,e)=>s+(Number(e.amount)||0),0);
-  const dep = monthSavings.filter(s=>s.type==='deposit').reduce((s,x)=>s+(Number(x.amount)||0),0);
-  const wit = monthSavings.filter(s=>s.type==='withdrawal').reduce((s,x)=>s+(Number(x.amount)||0),0);
-
-  const pv = document.getElementById('printView');
-  pv.innerHTML = `
-    <div class="pv-header">
-      <h1>CjayBudgets — Statement</h1>
-      <div class="pv-sub">${MONTHS[month]} ${year}</div>
-    </div>
-
-    <div class="pv-section">
-      <h3>Summary</h3>
-      <div class="pv-summary">
-        <div class="pv-line"><span>Total Income</span><strong>${fmtNaira(income)}</strong></div>
-        <div class="pv-line"><span>Total Expenses</span><strong>${fmtNaira(expense)}</strong></div>
-        <div class="pv-line"><span>Net</span><strong>${fmtNaira(income-expense)}</strong></div>
-        <div class="pv-line"><span>Savings Added</span><strong>${fmtNaira(dep)}</strong></div>
-        <div class="pv-line"><span>Savings Withdrawn</span><strong>${fmtNaira(wit)}</strong></div>
-        <div class="pv-line"><span>Net Savings</span><strong>${fmtNaira(dep-wit)}</strong></div>
-      </div>
-    </div>
-
-    <div class="pv-section">
-      <h3>Entries</h3>
-      <table>
-        <thead><tr><th>Date</th><th>Type</th><th>Category</th><th>Description</th><th style="text-align:right">Amount</th></tr></thead>
-        <tbody>
-          ${monthEntries.length ? monthEntries.map(e => `
-            <tr>
-              <td>${esc(e.date)}</td>
-              <td>${esc(e.type)}</td>
-              <td>${esc(e.category||'—')}</td>
-              <td>${esc(e.description||'—')}</td>
-              <td class="amt">${e.type==='Income'?'+':'-'}${fmtNaira(e.amount)}</td>
-            </tr>`).join('') : '<tr><td colspan="5" style="text-align:center;color:#888">No entries</td></tr>'}
-        </tbody>
-      </table>
-    </div>
-
-    <div class="pv-section">
-      <h3>Savings Ledger</h3>
-      <table>
-        <thead><tr><th>Date</th><th>Type</th><th>Note</th><th style="text-align:right">Amount</th></tr></thead>
-        <tbody>
-          ${monthSavings.length ? monthSavings.map(s => `
-            <tr>
-              <td>${esc(s.date)}</td>
-              <td>${s.type==='deposit'?'Deposit':'Withdrawal'}</td>
-              <td>${esc(s.note||'—')}</td>
-              <td class="amt">${s.type==='deposit'?'+':'-'}${fmtNaira(s.amount)}</td>
-            </tr>`).join('') : '<tr><td colspan="4" style="text-align:center;color:#888">No savings activity</td></tr>'}
-        </tbody>
-      </table>
-    </div>
-
-       <div class="pv-footer">
-      Generated on ${new Date().toLocaleString()} · CjayBudgets
-    </div>
-  `;
-}
-
-/* ============================================================
-   SAVINGS STATEMENT (bank-style PDF)
-   ============================================================ */
-function buildSavingsStatement(year, month){
-  const monthStart = new Date(year, month, 1);
-  const monthEnd = new Date(year, month + 1, 0, 23, 59, 59);
-
-  // Filter the month's activity
-  const monthSavings = state.savings.filter(s => {
-    const d = parseDate(s.date);
-    return d && d >= monthStart && d <= monthEnd;
-  }).sort((a,b) => (a.date||'').localeCompare(b.date||''));
-
-  const deposits = monthSavings.filter(s => s.type === 'deposit');
-  const withdrawals = monthSavings.filter(s => s.type === 'withdrawal');
-
-  const depositTotal = deposits.reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
-  const withdrawalTotal = withdrawals.reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
-  const netChange = depositTotal - withdrawalTotal;
-
-  // Opening balance = everything before this month
-  const openingBalance = state.savings
-    .filter(s => {
-      const d = parseDate(s.date);
-      return d && d < monthStart;
-    })
-    .reduce((sum, s) => sum + (s.type === 'deposit' ? 1 : -1) * (Number(s.amount) || 0), 0);
-
-  const closingBalance = openingBalance + netChange;
-
-  // Tag breakdown for withdrawals
-  const tagTotals = {};
-  withdrawals.forEach(s => {
-    const k = s.tag || 'Untagged';
-    tagTotals[k] = (tagTotals[k] || 0) + (Number(s.amount) || 0);
-  });
-  const tagRows = Object.entries(tagTotals).sort((a,b) => b[1] - a[1]);
-
-  const pv = document.getElementById('printView');
-  pv.className = 'print-view pv-statement';
-  pv.innerHTML = `
-    <div class="pv-header">
-      <div>
-        <h1>CjayBudgets</h1>
-        <div class="pv-sub">Savings Statement · ${MONTHS[month]} ${year}</div>
-      </div>
-      <div class="pv-meta">
-        Generated<br>
-        ${new Date().toLocaleDateString('en-GB', {day:'numeric', month:'short', year:'numeric'})}
-      </div>
-    </div>
-
-    <div class="pv-balance-box">
-      <div>
-        <div class="pbb-label">Opening Balance</div>
-        <div class="pbb-value">${fmtNaira(openingBalance)}</div>
-      </div>
-      <div>
-        <div class="pbb-label">Net Change</div>
-        <div class="pbb-value ${netChange >= 0 ? 'positive' : 'negative'}">
-          ${netChange >= 0 ? '+' : ''}${fmtNaira(netChange)}
-        </div>
-      </div>
-      <div>
-        <div class="pbb-label">Closing Balance</div>
-        <div class="pbb-value">${fmtNaira(closingBalance)}</div>
-      </div>
-    </div>
-
-    <div class="pv-section">
-      <h3>Deposits</h3>
-      <table>
-        <thead>
-          <tr>
-            <th style="width:22%">Date</th>
-            <th>Note</th>
-            <th style="text-align:right;width:25%">Amount</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${deposits.length ? deposits.map(s => `
-            <tr>
-              <td>${esc(s.date)}</td>
-              <td>${esc(s.note || '—')}</td>
-              <td class="amt positive">+${fmtNaira(s.amount)}</td>
-            </tr>
-          `).join('') : '<tr><td colspan="3" style="text-align:center;color:#999;padding:20px">No deposits this month</td></tr>'}
-        </tbody>
-        <tfoot>
-          <tr>
-            <td colspan="2">Total Deposits</td>
-            <td class="amt positive">+${fmtNaira(depositTotal)}</td>
-          </tr>
-        </tfoot>
-      </table>
-    </div>
-
-    <div class="pv-section">
-      <h3>Withdrawals</h3>
-      <table>
-        <thead>
-          <tr>
-            <th style="width:22%">Date</th>
-            <th>Note</th>
-            <th style="width:20%">Reason</th>
-            <th style="text-align:right;width:22%">Amount</th>
-          </tr>
-        </thead>
-        <tbody>
-          ${withdrawals.length ? withdrawals.map(s => `
-            <tr>
-              <td>${esc(s.date)}</td>
-              <td>${esc(s.note || '—')}</td>
-              <td>${esc(s.tag || '—')}</td>
-              <td class="amt negative">-${fmtNaira(s.amount)}</td>
-            </tr>
-          `).join('') : '<tr><td colspan="4" style="text-align:center;color:#999;padding:20px">No withdrawals this month</td></tr>'}
-        </tbody>
-        <tfoot>
-          <tr>
-            <td colspan="3">Total Withdrawals</td>
-            <td class="amt negative">-${fmtNaira(withdrawalTotal)}</td>
-          </tr>
-        </tfoot>
-      </table>
-    </div>
-
-    ${tagRows.length ? `
-      <div class="pv-section">
-        <h3>Withdrawal Breakdown</h3>
-        <table>
-          <thead>
-            <tr>
-              <th>Reason</th>
-              <th style="text-align:right;width:30%">Total</th>
-            </tr>
-          </thead>
-          <tbody>
-            ${tagRows.map(([tag, amt]) => `
-              <tr>
-                <td>${esc(tag)}</td>
-                <td class="amt negative">-${fmtNaira(amt)}</td>
-              </tr>
-            `).join('')}
-          </tbody>
-        </table>
-      </div>
-    ` : ''}
-
-    <div class="pv-footer">
-      CjayBudgets · Personal Finance Tracker
-    </div>
-  `;
-}
-function enableViewOnly(){
-  ui.viewOnly = true;
-  document.getElementById('viewBadge').classList.remove('hidden');
-  updateFab();
-  // Seed sample data if empty
-  if(!state.entries.length && !state.savings.length){
-    state.entries = [
-      { id:'d1', date:todayISO(), type:'Income', category:'Allowance', description:'Monthly allowance', amount:20000, recurring:true },
-      { id:'d2', date:todayISO(), type:'Expense', category:'Food', description:'Groceries', amount:4500, recurring:false },
-      { id:'d3', date:todayISO(), type:'Expense', category:'Transport', description:'Bus fare', amount:800, recurring:false }
-    ];
-    state.savings = [
-      { id:'s1', date:todayISO(), type:'deposit', amount:5000, note:'Monthly savings' },
-      { id:'s2', date:todayISO(), type:'withdrawal', amount:2000, note:'Bought shoes' }
-    ];
-  }
-}
-
-/* ============================================================
-   EVENT LISTENERS
-   ============================================================ */
-function bindEvents(){
-  // Tabs
-  document.querySelectorAll('.tab-btn').forEach(b => {
-    b.onclick = () => switchTab(b.dataset.tab);
-  });
-
-   // Top bar — theme stays one-tap
-  document.getElementById('themeBtn').onclick = toggleTheme;
-
-  // Clickable summary cards (Income / Expenses)
-  document.getElementById('sumIncomeCard').onclick = () => openSummaryDetailModal('Income');
-  document.getElementById('sumExpenseCard').onclick = () => openSummaryDetailModal('Expense');
-
-  // Weekly snapshot → opens Expenses drill-down scoped to this week
-  document.getElementById('weeklySnapshotCard').onclick = () => {
-    openSummaryDetailModal('Expense', 'week');
-  };
-
-  // Hamburger menu
-  const menuBtn = document.getElementById('menuBtn');
-  const menuDropdown = document.getElementById('menuDropdown');
-
-  function openMenu(){
-    ui.menuOpen = true;
-    menuDropdown.classList.remove('hidden');
-    menuBtn.setAttribute('aria-expanded', 'true');
-  }
-  function closeMenu(){
-    ui.menuOpen = false;
-    menuDropdown.classList.add('hidden');
-    menuBtn.setAttribute('aria-expanded', 'false');
-  }
-
-  menuBtn.onclick = (e) => {
-    e.stopPropagation();
-    ui.menuOpen ? closeMenu() : openMenu();
-  };
-
-  // Close menu when clicking anywhere else
-  document.addEventListener('click', (e) => {
-    if(!ui.menuOpen) return;
-    if(e.target.closest('.menu-wrap')) return;
-    closeMenu();
-  });
-
-  // Close on Escape
-  document.addEventListener('keydown', (e) => {
-    if(e.key === 'Escape' && ui.menuOpen) closeMenu();
-  });
-
-  // Menu items — open their respective modals, then close the menu
-  document.getElementById('searchBtn').onclick = () => {
-    closeMenu();
-    openSearchModal();
-  };
-  document.getElementById('budgetBtn').onclick = () => {
-    closeMenu();
-    openBudgetSettingsModal();
-  };
-    document.getElementById('settingsBtn').onclick = () => {
-    closeMenu();
-    openSettingsModal();
-  };
-  document.getElementById('goalBtn').onclick = () => {
-    closeMenu();
-    openGoalSettingsModal();
-  };
-
- // (Spend card collapse logic removed — the spend card no longer exists)
-
-  // Budget card collapse toggle
-  document.getElementById('budgetCollapseBtn').onclick = () => {
-    ui.budgetCollapsed = !ui.budgetCollapsed;
-    try{
-      localStorage.setItem('cjay_budgets_budget_collapsed', String(ui.budgetCollapsed));
-    }catch(e){}
-    renderBudgetTracker();
-  };
-  // Period nav
-  document.getElementById('prevPeriod').onclick = () => {
-    ui.visibleBudgetLimit = 8;
-    if(ui.viewPeriod === 'month'){
-      ui.month--; if(ui.month < 0){ ui.month = 11; ui.year--; }
-    } else if(ui.viewPeriod === 'week'){
-      ui.weekAnchor.setDate(ui.weekAnchor.getDate() - 7);
-    } else {
-      ui.dayAnchor.setDate(ui.dayAnchor.getDate() - 1);
-    }
-    render();
-  };
-  document.getElementById('nextPeriod').onclick = () => {
-    ui.visibleBudgetLimit = 8;
-    if(ui.viewPeriod === 'month'){
-      ui.month++; if(ui.month > 11){ ui.month = 0; ui.year++; }
-    } else if(ui.viewPeriod === 'week'){
-      ui.weekAnchor.setDate(ui.weekAnchor.getDate() + 7);
-    } else {
-      ui.dayAnchor.setDate(ui.dayAnchor.getDate() + 1);
-    }
-    render();
-  };
-  document.getElementById('periodLabel').onclick = openPeriodPicker;
-
-  // Savings actions
-  document.getElementById('depositBtn').onclick  = () => openSavingsModal('deposit');
-  document.getElementById('withdrawBtn').onclick = () => openSavingsModal('withdrawal');
-
-  // FAB
-  document.getElementById('fabBtn').onclick = () => {
-    if(ui.activeTab === 'budget') openEntryModal(null);
-    else openSavingsModal('deposit');
-  };
-}
-/* ============================================================
-   OFFLINE / ONLINE HANDLING
-   ============================================================ */
-function createOfflineBanner(){
-  if(document.getElementById('offlineBanner')) return;
-  const el = document.createElement('div');
-  el.className = 'offline-banner';
-  el.id = 'offlineBanner';
-  el.innerHTML = '<i class="fas fa-plane-slash"></i> You\'re offline — changes save locally and sync when you\'re back';
-  document.body.appendChild(el);
-}
-
-function updateOnlineStatus(){
-  const online = navigator.onLine;
-  const banner = document.getElementById('offlineBanner');
-  if(banner){
-    banner.classList.toggle('show', !online);
-  }
-  document.body.classList.toggle('offline', !online);
-}
-
-/* ============================================================
-   UPDATE AVAILABLE HANDLER
-   ============================================================ */
-let updateToastTimer = null;
-let updateToastDismissed = false;
-
-function showUpdateToast(){
-  // Don't nag if already dismissed this session
-  if(updateToastDismissed) return;
-
-  const existing = document.getElementById('updateToast');
-  if(existing) return;
-
-  const el = document.createElement('div');
-  el.className = 'update-toast';
-  el.id = 'updateToast';
-  el.innerHTML = `
-    <span>✨ New version available</span>
-    <button class="update-refresh" id="updateRefreshBtn">Refresh</button>
-    <button class="update-dismiss" id="updateDismissBtn" aria-label="Dismiss">✕</button>
-  `;
-  document.body.appendChild(el);
-
-  requestAnimationFrame(() => el.classList.add('show'));
-
-  function hideToast(){
-    el.classList.remove('show');
-    clearTimeout(updateToastTimer);
-    setTimeout(() => el.remove(), 300);
-  }
-
-  // Auto-hide after 15 seconds
-  updateToastTimer = setTimeout(hideToast, 15000);
-
-  // Refresh button
-  document.getElementById('updateRefreshBtn').onclick = async () => {
-    try{
-      const reg = await navigator.serviceWorker.getRegistration();
-      if(reg && reg.waiting){
-        reg.waiting.postMessage({type:'SKIP_WAITING'});
-      }
-    }catch(e){}
-    setTimeout(() => window.location.reload(), 200);
-  };
-
-  // Dismiss button — remembers for this session so it doesn't keep popping back
-  document.getElementById('updateDismissBtn').onclick = () => {
-    updateToastDismissed = true;
-    hideToast();
-  };
-}
-
-// Listen for the custom event fired by the registration script in index.html
-window.addEventListener('sw-update-available', showUpdateToast);
-
-// Also react to SW telling us directly
-if('serviceWorker' in navigator){
-  navigator.serviceWorker.addEventListener('message', (event) => {
-    if(event.data && event.data.type === 'UPDATE_AVAILABLE'){
-      showUpdateToast();
-    }
-  });
-}
-
-/* ============================================================
-   BOOT
-   ============================================================ */
 function boot(){
-  // Restore budget card collapse state
-  const savedCollapsed = localStorage.getItem('cjay_budgets_budget_collapsed');
-  if(savedCollapsed === 'true'){
-    ui.budgetCollapsed = true;
-  }
-  createOfflineBanner();
-  updateOnlineStatus();
-  window.addEventListener('online', updateOnlineStatus);
-  window.addEventListener('offline', updateOnlineStatus);
-
-  // Detect view-only mode via URL param ?view=1
-  const params = new URLSearchParams(window.location.search);
-  const viewOnly = params.get('view') === '1' || params.get('readonly') === '1';
-
-  loadState();
-  applyTheme();
-  bindEvents();
-  switchTab('budget');
-
-  if(viewOnly) enableViewOnly();
-
-  render();
-  initDrive();
-
-  setTimeout(() => {
-    const ls = document.getElementById('loadingScreen');
-    ls.classList.add('hidden');
-    setTimeout(() => ls.remove(), 400);
-  }, 200);
+ loadState();
+ const params=new URLSearchParams(location.search);
+ ui.viewOnly=params.get('view')==='1';
+ if(ui.viewOnly&&!state.entries.length&&!state.savings.length){
+  const now=new Date();
+  state.displayName='Guest';
+  state.entries=[
+   {id:'v1',date:todayISO(now),type:'Income',category:'Income',description:'Monthly Allowance',amount:120000,recurring:true},
+   {id:'v2',date:todayISO(now),type:'Expense',category:'Food',description:'Chicken Republic — Lunch',amount:4500,recurring:false},
+   {id:'v3',date:todayISO(now),type:'Expense',category:'Transport',description:'Keke To School Gate',amount:400,recurring:false}];
+  state.savings=[{id:'vs1',date:todayISO(now),type:'deposit',amount:5000,note:'Monthly Savings'}];
+  state.budget={enabled:true,total:150000,envelopes:[{category:'Food',amount:50000}]};
+  state.goals=[{id:'vg1',label:'Emergency Fund',target:120000,note:'Three Months Of Breathing Room',icon:'fa-shield-halved'}];
+ }
+ document.querySelectorAll('#bottomNav button').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
+ $('fabBtn').onclick=()=>{ui.fabOpen=!ui.fabOpen;renderFab();};
+ document.addEventListener('click',e=>{
+  if(ui.fabOpen&&!e.target.closest('#fabWrap')){ui.fabOpen=false;renderFab();}});
+ window.addEventListener('sw-update-available',()=>{
+  toast('Update Available','Refresh',()=>location.reload());});
+ render();
+ const ls=$('loadingScreen');if(ls)ls.remove();
+ maybeOnboard();
+ setTimeout(initDrive,1200);
 }
-
-// Kick off when DOM is ready
-if(document.readyState === 'loading'){
-  document.addEventListener('DOMContentLoaded', boot);
-} else {
-  boot();
-}
-
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',boot);
+else boot();
 })();

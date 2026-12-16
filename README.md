@@ -7,7 +7,7 @@ CjayBudgets is a simple, offline-first web app for tracking income, expenses, an
 ## Features
 
 - **Budget tab** — one-screen home: total balance (reconciled with opening balance + money in − money out), budget left with safe-to-spend per day, and your last 5 transactions. The + button opens Add Expense, Add Income, Import Statement and Category Budgets.
-- **Statement import** — upload a bank CSV statement, review auto-categorised rows (Confident / Guess / Needs Review / Duplicate), and confirm. Agent cash withdrawals (₦5,100 = ₦5,000 cash + ₦100 charge) split into Cash Out + Fees; repeated transfers to the same person are guessed as food-vendor payments and learned as rules once confirmed. PDF statements are not supported yet.
+- **Statement import** — upload a bank PDF (PalmPay layout recognised) or CSV statement, review auto-categorised rows (Confident / Guess / Needs Review / Duplicate), and confirm. Agent cash withdrawals (₦5,100 = ₦5,000 cash + ₦100 charge) split into Cash Out + Fees; repeated transfers to the same person are guessed as food-vendor payments and learned as rules once confirmed. CashBox Auto Save internal movements are ignored on import.
 - **Monthly budget & envelopes** — set a monthly total and per-category envelopes, then watch spending against each.
 - **Savings tab** — multiple savings goals as tappable cards (one-tap or exact-amount top-ups in a modal), next-milestone amount, and a deposits-and-withdrawals ledger.
 - **Stats tab** — spending by category, a subscription detector (recurring debits flagged, with editable amount and due date), and a downloadable month-end recap image.
@@ -24,7 +24,7 @@ CjayBudgets is a simple, offline-first web app for tracking income, expenses, an
 ## How to use
 
 1. Open the app in a browser (or install it to your home screen from the browser menu).
-2. Tap **+** to log income/expense, import a bank statement CSV, or manage category budgets.
+2. Tap **+** to log income/expense, import a bank statement PDF/CSV, or manage category budgets.
 3. Switch between **Budget**, **Savings**, **Stats** and **Settings** in the bottom nav.
 4. Tap a savings goal card to add money to it.
 5. In Settings you can set your display name, connect Google Drive sync and export a local backup.

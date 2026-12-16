@@ -8,7 +8,7 @@ const DRIVE_FOLDER='CjayBudgets';
 const CLIENT_KEY='cjay_gdrive_client_id';
 const MONTHS=['January','February','March','April','May','June','July','August','September','October','November','December'];
 const CUR='₦';
-const CATEGORIES=['Food','Transport','Data & Airtime','School','Cash Out','Fees','Shopping','Health','Subscriptions','Entertainment','Transfer','Income','Other'];
+const CATEGORIES=['Food','Transport','Data & Airtime','School','Cash Out','Fees','Shopping','Health','Subscriptions','Entertainment','Transfer','Savings','Income','Other'];
 const CAT_STYLE={
  'Food':['fa-utensils','#c96f4a','rgba(201,111,74,.14)'],
  'Transport':['fa-car','#2e7dd1','rgba(46,125,209,.13)'],
@@ -21,6 +21,7 @@ const CAT_STYLE={
  'Subscriptions':['fa-repeat','#06b6d4','rgba(6,182,212,.13)'],
  'Entertainment':['fa-film','#f97316','rgba(249,115,22,.13)'],
  'Transfer':['fa-arrow-right-arrow-left','#6366f1','rgba(99,102,241,.13)'],
+ 'Savings':['fa-piggy-bank','#0e7a5a','rgba(14,122,90,.13)'],
  'Income':['fa-arrow-down','#2e9e5b','rgba(46,158,91,.13)'],
  'Other':['fa-circle-dot','#8a8f9c','rgba(138,143,156,.15)']};
 function catStyle(c){return CAT_STYLE[c]||CAT_STYLE['Other'];}
@@ -651,7 +652,7 @@ const KEYWORD_RULES=[
  [/jumia|konga|shoprite|market|store|supermarket/i,'Shopping'],
  [/salary|allowance|stipend|credit alert|transfer from/i,'Income']];
 function merchantKey(desc){
- return normKey(desc).replace(/\b(pos|transfer|trf|payment|purchase|debit|credit|ref|txn|agent|terminal|opay|gtb|gtbank|access|uba|firstbank|zenith|kuda|palmpay|moniepoint)\b/g,' ')
+ return normKey(desc).replace(/\b(pos|transfer|trf|send|received|from|to|payment|purchase|debit|credit|ref|txn|agent|terminal|opay|gtb|gtbank|access|uba|firstbank|zenith|kuda|palmpay|moniepoint)\b/g,' ')
   .replace(/\d+/g,' ').replace(/\s+/g,' ').trim().split(' ').slice(0,4).join(' ');
 }
 function parseCSV(text){
@@ -732,17 +733,31 @@ function cashChargeSplit(amount,desc){
 }
 function categoriseImport(rows){
  const existingKeys=new Set(state.entries.map(e=>e.date+'|'+Math.round(Number(e.amount)||0)+'|'+normKey(e.description)));
- const seen=new Set();
+ const existingTxn=new Set(state.entries.map(e=>e.txnId).filter(Boolean));
+ const seen=new Set();const seenTxn=new Set();
+ /* PalmPay CashBox: Auto Save debits + paired self-credits are internal
+    movements, not spending/income. Ignore entirely (counted for transparency). */
+ const isCashBoxSave=r=>/cashbox\s+auto\s*save/i.test(r.description);
+ const cashBoxSaves=rows.filter(isCashBoxSave);
+ const isPairedSelfCredit=r=>r.type==='Income'&&/^received from\b/i.test(r.description)&&
+  cashBoxSaves.some(d=>Math.abs(d.amount-r.amount)<0.005&&
+   Math.abs((Date.parse(d.date+'T00:00:00')+(d.hour||0)*3600e3)-(Date.parse(r.date+'T00:00:00')+(r.hour||0)*3600e3))<=2*3600e3);
+ const internal=rows.filter(r=>isCashBoxSave(r)||isPairedSelfCredit(r));
+ rows=rows.filter(r=>!internal.includes(r));
+ ui.importIgnored=internal.length;
  /* Recurring-transfer pattern: same recipient, repeated, similar amounts/times */
  const byMerchant={};
  rows.forEach(r=>{const k=merchantKey(r.description);(byMerchant[k]=byMerchant[k]||[]).push(r);});
  return rows.map(r=>{
   const dupKey=r.date+'|'+Math.round(r.amount)+'|'+normKey(r.description);
-  const isDup=existingKeys.has(dupKey)||seen.has(dupKey);seen.add(dupKey);
+  const isDup=r.txnId?(existingTxn.has(r.txnId)||seenTxn.has(r.txnId))
+                      :(existingKeys.has(dupKey)||seen.has(dupKey));
+  seen.add(dupKey);if(r.txnId)seenTxn.add(r.txnId);
   let category='Other',reason='review',why='No clear match — pick a category.',split=null;
   const mk=merchantKey(r.description);
   const learned=state.rules.find(rule=>rule.key&&mk.includes(rule.key));
-  if(r.type==='Income'){category='Income';reason='confident';why='Money coming in.';}
+  if(r.type==='Income'){category='Income';reason='confident';
+   why=/cashbox interest/i.test(r.description)?'CashBox interest earned — real income.':'Money coming in.';}
   else if(learned){category=learned.category;reason='confident';why='Learned rule: “'+learned.key+'” → '+learned.category+'.';}
   else{
    const splitTry=cashChargeSplit(r.amount,r.description);
@@ -753,7 +768,9 @@ function categoriseImport(rows){
    }else{
     const kw=KEYWORD_RULES.find(([re])=>re.test(r.description));
     if(kw){category=kw[1];reason='confident';why='Matched a known merchant keyword.';}
-    else if(/transfer|trf/i.test(r.description)){
+    else if(isPos){category='Cash Out';reason='review';
+     why='POS debit — could be a purchase or cash withdrawal. Check before confirming.';}
+    else if(/transfer|trf|^send to\b|^received from\b/i.test(r.description)){
      const peers=byMerchant[mk]||[];
      const similar=peers.filter(p=>Math.abs(p.amount-r.amount)<=Math.max(500,r.amount*.4));
      const hours=peers.map(p=>p.hour).filter(h=>h!=null);
@@ -762,24 +779,131 @@ function categoriseImport(rows){
       category='Food';reason='guess';
       why=`${peers.length} transfers to the same person${lunchy?' around lunchtime':''} — likely a small food vendor without a business account. Confirm and I will learn it.`;
      }else{category='Transfer';reason='review';why='Transfer with no clear pattern yet.';}
-    }else if(isPos){category='Cash Out';reason='review';
-     why='POS debit — could be a purchase or cash withdrawal. Check before confirming.';}
+    }
    }
   }
   if(isDup){reason='duplicate';why='Already in your entries (same date, amount and narration).';}
   return{...r,category,reason,why,split,include:!isDup,originalCategory:category};
  });
 }
+
+/* ---------- PDF statement import (PalmPay layout + generic fallback) ---------- */
+const PDFJS_URL='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+const PDFJS_WORKER='https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+let pdfJsPromise=null;
+function loadPdfJs(){
+ if(window.pdfjsLib)return Promise.resolve(window.pdfjsLib);
+ if(pdfJsPromise)return pdfJsPromise;
+ pdfJsPromise=new Promise((resolve,reject)=>{
+  const sc=document.createElement('script');sc.src=PDFJS_URL;
+  sc.onload=()=>{if(window.pdfjsLib){window.pdfjsLib.GlobalWorkerOptions.workerSrc=PDFJS_WORKER;resolve(window.pdfjsLib);}
+   else reject(new Error('pdf.js failed to initialise'));};
+  sc.onerror=()=>reject(new Error('Could not load the PDF reader — check your connection and try again.'));
+  document.head.appendChild(sc);});
+ return pdfJsPromise;
+}
+/* items: [{str,x,y}] with y measured from page top. Returns import rows. */
+function rowsFromPdfItems(pages){
+ const rows=[];
+ pages.forEach(items=>{
+  const clean=items.filter(it=>it.str&&String(it.str).trim());
+  if(!clean.length)return;
+  /* Column positions from the table header when present (PalmPay layout) */
+  let detailX=null,moneyInX=null,headerY=-Infinity;
+  clean.forEach(it=>{
+   if(/^transaction$/i.test(it.str.trim())&&it.x>100&&it.x<300&&(detailX==null||it.x<detailX)){detailX=it.x;headerY=Math.max(headerY,it.y);}
+   if(/^money$/i.test(it.str.trim())&&it.x>200&&moneyInX==null)moneyInX=it.x;
+  });
+  if(detailX==null)detailX=120;
+  if(moneyInX==null)moneyInX=detailX+110;
+  /* Group items into lines by y */
+  const lines=[];
+  clean.slice().sort((a,b)=>a.y-b.y||a.x-b.x).forEach(it=>{
+   const line=lines.find(l=>Math.abs(l.y-it.y)<=3);
+   if(line){line.items.push(it);}else lines.push({y:it.y,items:[it]});
+  });
+  lines.forEach(l=>{l.items.sort((a,b)=>a.x-b.x);
+   l.text=l.items.map(i=>i.str.trim()).join(' ');});
+  const dateRe=/(\d{1,2})\/(\d{1,2})\/(\d{4})\s+(\d{1,2}):(\d{2})(?::(\d{2}))?\s*(AM|PM)/i;
+  const amtRe=/([+-])\s?([\d,]+\.\d{2})/;
+  const anchors=[];
+  lines.forEach(l=>{
+   const dm=l.text.match(dateRe),am=l.text.match(amtRe);
+   if(!dm||!am||l.y<=headerY)return;
+   let hour=Number(dm[4]);const ap=dm[7].toUpperCase();
+   if(ap==='PM'&&hour<12)hour+=12;if(ap==='AM'&&hour===12)hour=0;
+   const amount=parseFloat(am[2].replace(/,/g,''));
+   if(!(amount>0))return;
+   const txnItem=l.items.filter(i=>i.x>moneyInX+150&&/^[A-Za-z0-9_]{8,}$/.test(i.str.trim())).pop();
+   const detailParts=l.items.filter(i=>i.x>=detailX-8&&i.x<moneyInX-4).map(i=>i.str.trim());
+   anchors.push({y:l.y,date:`${dm[3]}-${String(dm[1]).padStart(2,'0')}-${String(dm[2]).padStart(2,'0')}`,
+    hour,minute:Number(dm[5]),amount,type:am[1]==='+'?'Income':'Expense',
+    txnId:txnItem?txnItem.str.trim():null,detailParts});
+  });
+  if(!anchors.length)return;
+  /* Wrapped detail lines sit just above/below their dated line */
+  lines.forEach(l=>{
+   if(l.y<=headerY||dateRe.test(l.text))return;
+   const parts=l.items.filter(i=>i.x>=detailX-8&&i.x<moneyInX-4).map(i=>i.str.trim());
+   if(!parts.length)return;
+   let best=null,bestDist=Infinity;
+   anchors.forEach(a=>{const d=Math.abs(a.y-l.y);if(d<bestDist){bestDist=d;best=a;}});
+   if(best&&bestDist<=14){
+    if(l.y<best.y)best.detailParts.unshift(...parts);else best.detailParts.push(...parts);
+   }
+  });
+  anchors.forEach(a=>{
+   const description=a.detailParts.join(' ').replace(/\s+/g,' ').trim();
+   if(!description)return;
+   rows.push({date:a.date,hour:a.hour,description,amount:a.amount,type:a.type,txnId:a.txnId});
+  });
+ });
+ return rows;
+}
+/* Generic fallback: plain text lines with a date and a signed/column amount */
+function rowsFromPdfText(text){
+ const rows=[];
+ String(text).split(/\n+/).forEach(line=>{
+  const d=parseStmtDate(line);if(!d)return;
+  const am=line.match(/([+-])\s?([\d,]+\.\d{2})/)||line.match(/([\d,]+\.\d{2})\s*(CR|DR)\b/i);
+  if(!am)return;
+  const amount=parseFloat(am[2].replace(/,/g,''));
+  if(!(amount>0))return;
+  const type=(am[1]==='+'||/CR/i.test(am[2]||''))?'Income':'Expense';
+  const desc=line.replace(/(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{2,4})/,' ')
+   .replace(/([+-])?\s?[\d,]+\.\d{2}/g,' ').replace(/\s+/g,' ').trim();
+  if(desc.length<3)return;
+  rows.push({date:d.date,hour:d.hour,description:desc,amount,type});
+ });
+ return rows;
+}
+async function rowsFromPDF(arrayBuffer){
+ const pdfjs=await loadPdfJs();
+ const doc=await pdfjs.getDocument({data:arrayBuffer}).promise;
+ const pages=[];let allText='';
+ for(let n=1;n<=doc.numPages;n++){
+  const page=await doc.getPage(n);
+  const viewport=page.getViewport({scale:1});
+  const tc=await page.getTextContent();
+  const items=tc.items.filter(i=>i.str&&i.str.trim()).map(i=>({
+   str:i.str,x:i.transform[4],y:viewport.height-i.transform[5]}));
+  pages.push(items);
+  allText+=items.map(i=>i.str).join('\n')+'\n';
+ }
+ let rows=rowsFromPdfItems(pages);
+ if(rows.length<3)rows=rowsFromPdfText(allText);
+ return rows;
+}
 function renderImport(el){
  el.innerHTML=subHead('Import Statement')+`
   <div class="card" style="margin-bottom:12px">
    <h3 style="margin-bottom:6px">How It Works</h3>
-   <div class="small soft">Export a CSV statement from your bank app (OPay, GTBank, Kuda and most others offer this), upload it here, review every guess, then confirm. Nothing is added without your say-so. PDF statements are not supported yet — CSV only.</div>
+   <div class="small soft">Export a statement from your bank app — PDF (PalmPay layout recognised) or CSV — upload it here, review every guess, then confirm. Nothing is added without your say-so. CashBox Auto Save movements are ignored as internal transfers.</div>
   </div>
   <button class="drop" id="dropBtn"><i class="fas fa-file-arrow-up"></i>
-   <div style="font-weight:800;color:var(--text)">Choose Statement CSV</div>
+   <div style="font-weight:800;color:var(--text)">Choose Statement PDF Or CSV</div>
    <div class="small">Date, narration and debit/credit columns are detected automatically.</div></button>
-  <input type="file" id="stmtFile" accept=".csv,text/csv,text/plain" class="hidden">
+  <input type="file" id="stmtFile" accept=".pdf,.csv,application/pdf,text/csv,text/plain" class="hidden">
   <div class="section-head"><h3>What The Parser Knows</h3></div>
   <div class="card small soft" style="display:grid;gap:9px">
    <div><b style="color:var(--text)">Agent Charges</b> — ₦2,100 / ₦5,100 style debits are read as round cash + ₦100 charge (₦200 above ₦5,000, ₦300 from ₦10,000) and split into Cash Out + Fees.</div>
@@ -788,16 +912,17 @@ function renderImport(el){
   </div>`;
  bindBack();
  $('dropBtn').onclick=()=>$('stmtFile').click();
- $('stmtFile').onchange=e=>{
+ $('stmtFile').onchange=async e=>{
   const file=e.target.files[0];if(!file)return;
-  const reader=new FileReader();
-  reader.onload=()=>{
-   const rows=rowsFromCSV(String(reader.result||''));
-   if(!rows.length){toast('No Transactions Found In That File');return;}
+  const isPdf=/\.pdf$/i.test(file.name)||file.type==='application/pdf';
+  try{
+   toast(isPdf?'Reading PDF Statement…':'Reading Statement…');
+   const rows=isPdf?await rowsFromPDF(await file.arrayBuffer())
+                   :rowsFromCSV(await file.text());
+   if(!rows.length){toast(isPdf?'Couldn\'t Read This Statement Format':'No Transactions Found In That File');return;}
    ui.importRows=categoriseImport(rows);
    openScreen('importReview');
-  };
-  reader.readAsText(file);
+  }catch(err){toast(err&&err.message?err.message:'Could Not Read That File');}
  };
 }
 function renderImportReview(el){
@@ -811,7 +936,7 @@ function renderImportReview(el){
    <div class="tile tint-blue"><div class="lab">Rows Found</div><div class="val num">${rows.length}</div></div>
    <div class="tile tint-gold"><div class="lab">Need Your Eye</div><div class="val num">${counts.guess+counts.review}</div></div>
   </div>
-  <div class="small soft" style="margin-bottom:12px">${counts.confident} Confident · ${counts.guess} Guesses · ${counts.review} Need Review · ${counts.duplicate} Duplicates. Correcting a category teaches a rule for next time.</div>
+  <div class="small soft" style="margin-bottom:12px">${counts.confident} Confident · ${counts.guess} Guesses · ${counts.review} Need Review · ${counts.duplicate} Duplicates${ui.importIgnored?' · '+ui.importIgnored+' Internal CashBox Movements Ignored':''}. Correcting a category teaches a rule for next time.</div>
   <div style="display:flex;gap:8px;margin-bottom:12px">
    <button class="btn btn-secondary" id="tickAllBtn" style="margin-top:0">Tick All New</button>
    <button class="btn btn-secondary" id="untickBtn" style="margin-top:0">Untick All</button></div>
@@ -844,13 +969,13 @@ function renderImportReview(el){
   chosen.forEach(r=>{
    if(r.split&&!r.splitOff&&r.category==='Cash Out'){
     state.entries.unshift({id:uid(),date:r.date,type:'Expense',category:'Cash Out',
-     description:r.description,amount:r.split.cash,recurring:false});
+     description:r.description,amount:r.split.cash,recurring:false,txnId:r.txnId||null});
     state.entries.unshift({id:uid(),date:r.date,type:'Expense',category:'Fees',
      description:'Agent Charge',amount:r.split.charge,recurring:false});
     added+=2;
    }else{
     state.entries.unshift({id:uid(),date:r.date,type:r.type,category:r.category,
-     description:r.description,amount:r.amount,recurring:false});
+     description:r.description,amount:r.amount,recurring:false,txnId:r.txnId||null});
     added++;
    }
    /* Learn from corrections and confirmed pattern guesses */
@@ -867,6 +992,7 @@ function renderImportReview(el){
   toast(`Imported ${added} Entr${added===1?'y':'ies'}${learned?' · '+learned+' Rule'+(learned===1?'':'s')+' Learned':''}`);
  };
 }
+if(typeof window!=='undefined')window.CjayBudgetsImport={rowsFromPdfItems,rowsFromPdfText,categoriseImport,cashChargeSplit};
 /* ---------- Settings ---------- */
 function renderSettings(el){
  const dark=document.documentElement.dataset.theme==='dark';
@@ -889,7 +1015,7 @@ function renderSettings(el){
    <button class="set-row" id="setRecurringRow"><span class="chip-icon" style="background:var(--gold-soft);color:var(--gold)"><i class="fas fa-repeat"></i></span>
     <span><span class="row-title" style="display:block">Recurring Templates</span><span class="row-sub">Manage Saved Recurring Entries</span></span><i class="fas fa-chevron-right chev"></i></button>
    <button class="set-row" id="setImportRow"><span class="chip-icon" style="background:var(--green-soft);color:var(--green)"><i class="fas fa-file-import"></i></span>
-    <span><span class="row-title" style="display:block">Import Bank Statement</span><span class="row-sub">CSV Upload With Review</span></span><i class="fas fa-chevron-right chev"></i></button>
+    <span><span class="row-title" style="display:block">Import Bank Statement</span><span class="row-sub">PDF Or CSV Upload With Review</span></span><i class="fas fa-chevron-right chev"></i></button>
   </div>
   <div class="section-head"><h3>Learned Import Rules</h3></div>
   <div class="card list-card">

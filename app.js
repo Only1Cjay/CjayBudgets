@@ -26,7 +26,7 @@ const CAT_STYLE={
  'Other':['fa-circle-dot','#8a8f9c','rgba(138,143,156,.15)']};
 function catStyle(c){return CAT_STYLE[c]||CAT_STYLE['Other'];}
 let state={entries:[],savings:[],budget:{enabled:false,total:0,envelopes:[]},
- goal:{enabled:false,label:'',target:0},goals:[],displayName:'',rules:[],subs:{}};
+ goal:{enabled:false,label:'',target:0},goals:[],displayName:'',rules:[],subs:{},openingBalance:0};
 let settings={lastBudgetSync:null,lastSavingsSync:null,plum:false};
 let ui={tab:'budget',screen:null,year:new Date().getFullYear(),month:new Date().getMonth(),
  search:'',viewOnly:false,importRows:null,fabOpen:false};
@@ -55,6 +55,7 @@ function loadState(){
   state.displayName=String(p.displayName||'');
   state.rules=Array.isArray(p.rules)?p.rules:[];
   state.subs=(p.subs&&typeof p.subs==='object')?p.subs:{};
+  state.openingBalance=Number(p.openingBalance)||0;
   settings.lastBudgetSync=p.lastBudgetSync||null;settings.lastSavingsSync=p.lastSavingsSync||null;settings.plum=!!p.plum;
  }catch(e){console.warn('Load failed',e);}
  /* Migrate legacy single goal into goals list (additive, legacy kept in sync) */
@@ -67,11 +68,12 @@ function saveState(){
  if(state.goals.length){state.goal={enabled:true,label:state.goals[0].label,target:state.goals[0].target};}
  try{localStorage.setItem(STORAGE_KEY,JSON.stringify({entries:state.entries,savings:state.savings,
   budget:state.budget,goal:state.goal,goals:state.goals,displayName:state.displayName,
-  rules:state.rules,subs:state.subs,lastBudgetSync:settings.lastBudgetSync,
+  rules:state.rules,subs:state.subs,openingBalance:state.openingBalance,lastBudgetSync:settings.lastBudgetSync,
   lastSavingsSync:settings.lastSavingsSync,plum:settings.plum}));}catch(e){console.warn('Save failed',e);}
 }
 function monthEntries(y,m){return state.entries.filter(e=>{const d=parseDate(e.date);return d&&d.getFullYear()===y&&d.getMonth()===m;});}
 function sumType(list,type){return list.filter(e=>e.type===type).reduce((s,e)=>s+(Number(e.amount)||0),0);}
+function totalBalance(){return (Number(state.openingBalance)||0)+sumType(state.entries,'Income')-sumType(state.entries,'Expense');}
 function savingsTotal(){return state.savings.reduce((s,x)=>s+(x.type==='deposit'?1:-1)*(Number(x.amount)||0),0);}
 function goalSaved(goal){
  const assigned=state.savings.filter(s=>s.goalId===goal.id);
@@ -157,7 +159,7 @@ function renderBudgetHome(el){
  const month=monthEntries(y,m);
  const moneyIn=sumType(month,'Income'),moneyOut=sumType(month,'Expense');
  const allIn=sumType(state.entries,'Income'),allOut=sumType(state.entries,'Expense');
- const balance=allIn-allOut,opening=balance-moneyIn+moneyOut;
+ const balance=totalBalance(),opening=balance-moneyIn+moneyOut;
  const daysInMonth=new Date(y,m+1,0).getDate();
  const daysLeft=daysInMonth-now.getDate()+1;
  let statusHtml='';
@@ -182,10 +184,11 @@ function renderBudgetHome(el){
    <div class="balance-label">Total Balance</div>
    <div class="balance-hero num">${fmt(balance)}</div>
    <div class="balance-grid">
-    <div class="balance-cell"><div class="lab"><span class="dot" style="background:var(--green)"></span>Money In · ${MONTHS[m]}</div><div class="val num">${fmt(moneyIn)}</div></div>
-    <div class="balance-cell"><div class="lab"><span class="dot" style="background:var(--gold)"></span>Money Out · ${MONTHS[m]}</div><div class="val num">${fmt(moneyOut)}</div></div>
+    <div class="balance-cell"><div class="lab"><span class="dot" style="background:var(--green)"></span>Money In (${MONTHS[m].slice(0,3)})</div><div class="val num">${fmt(moneyIn)}</div></div>
+    <div class="balance-cell"><div class="lab"><span class="dot" style="background:var(--gold)"></span>Money Out (${MONTHS[m].slice(0,3)})</div><div class="val num">${fmt(moneyOut)}</div></div>
    </div>
    <div class="opening-line">Opening Balance ${fmt(opening)} + Money In − Money Out = Total Balance</div>
+   ${balance<0?`<button class="btn btn-secondary" id="openingNudgeBtn" style="margin-top:12px">Balance Looks Off? Set Your Opening Balance</button>`:''}
   </div>
   <div style="height:12px"></div>${statusHtml}
   <div class="section-head"><h3>Recent Transactions</h3><button class="link" id="seeAllBtn">See All</button></div>
@@ -194,6 +197,7 @@ function renderBudgetHome(el){
  bindHeader();bindEntryRows(el);
  $('seeAllBtn').onclick=()=>openScreen('allEntries');
  const sb=$('setBudgetBtn');if(sb)sb.onclick=()=>openScreen('categories');
+ const ob=$('openingNudgeBtn');if(ob)ob.onclick=()=>openOpeningBalanceModal(Math.ceil(-balance));
 }
 /* ---------- All entries ---------- */
 function renderAllEntries(el){
@@ -738,11 +742,17 @@ function categoriseImport(rows){
  /* PalmPay CashBox: Auto Save debits + paired self-credits are internal
     movements, not spending/income. Ignore entirely (counted for transparency). */
  const isCashBoxSave=r=>/cashbox\s+auto\s*save/i.test(r.description);
- const cashBoxSaves=rows.filter(isCashBoxSave);
- const isPairedSelfCredit=r=>r.type==='Income'&&/^received from\b/i.test(r.description)&&
-  cashBoxSaves.some(d=>Math.abs(d.amount-r.amount)<0.005&&
-   Math.abs((Date.parse(d.date+'T00:00:00')+(d.hour||0)*3600e3)-(Date.parse(r.date+'T00:00:00')+(r.hour||0)*3600e3))<=2*3600e3);
- const internal=rows.filter(r=>isCashBoxSave(r)||isPairedSelfCredit(r));
+ const nameTokens=t=>String(t||'').toUpperCase().replace(/[^A-Z ]/g,' ').split(/\s+/).filter(w=>w.length>2);
+ const selfTokens=new Set([...nameTokens(rows.statementName),...nameTokens(state.displayName)]);
+ const isSelfCredit=r=>{if(r.type!=='Income')return false;
+  const m=r.description.match(/^received from\s+(.+)$/i);if(!m)return false;
+  const toks=nameTokens(m[1]);if(!toks.length||!selfTokens.size)return false;
+  const hits=toks.filter(t=>selfTokens.has(t)).length;
+  return hits>=Math.min(2,toks.length)&&hits>=Math.ceil(toks.length/2);};
+ const isMicroCredit=r=>r.type==='Income'&&
+  /(cashbox|interest|cash\s*back|reward|bonus|promo)/i.test(r.description)&&
+  !/^(received from|send to)\b/i.test(r.description);
+ const internal=rows.filter(r=>isCashBoxSave(r)||isSelfCredit(r)||isMicroCredit(r));
  rows=rows.filter(r=>!internal.includes(r));
  ui.importIgnored=internal.length;
  /* Recurring-transfer pattern: same recipient, repeated, similar amounts/times */
@@ -757,7 +767,7 @@ function categoriseImport(rows){
   const mk=merchantKey(r.description);
   const learned=state.rules.find(rule=>rule.key&&mk.includes(rule.key));
   if(r.type==='Income'){category='Income';reason='confident';
-   why=/cashbox interest/i.test(r.description)?'CashBox interest earned — real income.':'Money coming in.';}
+   why='Money coming in.';}
   else if(learned){category=learned.category;reason='confident';why='Learned rule: “'+learned.key+'” → '+learned.category+'.';}
   else{
    const splitTry=cashChargeSplit(r.amount,r.description);
@@ -805,6 +815,12 @@ function loadPdfJs(){
 /* items: [{str,x,y}] with y measured from page top. Returns import rows. */
 function rowsFromPdfItems(pages){
  const rows=[];
+ /* Account-holder name from statement header (for self-transfer detection) */
+ try{const first=(pages[0]||[]).filter(it=>it.str&&String(it.str).trim());
+  const nameLab=first.find(it=>/^name$/i.test(it.str.trim()));
+  if(nameLab){const parts=first.filter(it=>it.x>nameLab.x+20&&Math.abs(it.y-nameLab.y)<=26&&/^[A-Za-z][A-Za-z .'-]*$/.test(it.str.trim()))
+   .sort((a,b)=>a.y-b.y||a.x-b.x).map(it=>it.str.trim());
+   if(parts.length)rows.statementName=parts.join(' ');}}catch(e){}
  pages.forEach(items=>{
   const clean=items.filter(it=>it.str&&String(it.str).trim());
   if(!clean.length)return;
@@ -855,7 +871,7 @@ function rowsFromPdfItems(pages){
   anchors.forEach(a=>{
    const description=a.detailParts.join(' ').replace(/\s+/g,' ').trim();
    if(!description)return;
-   rows.push({date:a.date,hour:a.hour,description,amount:a.amount,type:a.type,txnId:a.txnId});
+   rows.push({date:a.date,hour:a.hour,minute:a.minute,description,amount:a.amount,type:a.type,txnId:a.txnId});
   });
  });
  return rows;
@@ -898,18 +914,12 @@ function renderImport(el){
  el.innerHTML=subHead('Import Statement')+`
   <div class="card" style="margin-bottom:12px">
    <h3 style="margin-bottom:6px">How It Works</h3>
-   <div class="small soft">Export a statement from your bank app — PDF (PalmPay layout recognised) or CSV — upload it here, review every guess, then confirm. Nothing is added without your say-so. CashBox Auto Save movements are ignored as internal transfers.</div>
+   <div class="small soft">Export a statement PDF or CSV from your bank app, upload it here, review the entries, then confirm. Nothing is added without your say-so.</div>
   </div>
   <button class="drop" id="dropBtn"><i class="fas fa-file-arrow-up"></i>
    <div style="font-weight:800;color:var(--text)">Choose Statement PDF Or CSV</div>
-   <div class="small">Date, narration and debit/credit columns are detected automatically.</div></button>
-  <input type="file" id="stmtFile" accept=".pdf,.csv,application/pdf,text/csv,text/plain" class="hidden">
-  <div class="section-head"><h3>What The Parser Knows</h3></div>
-  <div class="card small soft" style="display:grid;gap:9px">
-   <div><b style="color:var(--text)">Agent Charges</b> — ₦2,100 / ₦5,100 style debits are read as round cash + ₦100 charge (₦200 above ₦5,000, ₦300 from ₦10,000) and split into Cash Out + Fees.</div>
-   <div><b style="color:var(--text)">Food Vendors</b> — repeated transfers to the same person at similar times are guessed as Food, flagged for review, then learned.</div>
-   <div><b style="color:var(--text)">Duplicates</b> — rows already in your entries are flagged and left unticked.</div>
-  </div>`;
+   <div class="small">PDF or CSV from your bank app.</div></button>
+  <input type="file" id="stmtFile" accept=".pdf,.csv,application/pdf,text/csv,text/plain" class="hidden">`;
  bindBack();
  $('dropBtn').onclick=()=>$('stmtFile').click();
  $('stmtFile').onchange=async e=>{
@@ -936,7 +946,7 @@ function renderImportReview(el){
    <div class="tile tint-blue"><div class="lab">Rows Found</div><div class="val num">${rows.length}</div></div>
    <div class="tile tint-gold"><div class="lab">Need Your Eye</div><div class="val num">${counts.guess+counts.review}</div></div>
   </div>
-  <div class="small soft" style="margin-bottom:12px">${counts.confident} Confident · ${counts.guess} Guesses · ${counts.review} Need Review · ${counts.duplicate} Duplicates${ui.importIgnored?' · '+ui.importIgnored+' Internal CashBox Movements Ignored':''}. Correcting a category teaches a rule for next time.</div>
+  <div class="small soft" style="margin-bottom:12px">${counts.confident} Confident · ${counts.guess} Guesses · ${counts.review} Need Review · ${counts.duplicate} Duplicates${ui.importIgnored?' · '+ui.importIgnored+' Internal Movements Ignored':''}. Correcting a category teaches a rule for next time.</div>
   <div style="display:flex;gap:8px;margin-bottom:12px">
    <button class="btn btn-secondary" id="tickAllBtn" style="margin-top:0">Tick All New</button>
    <button class="btn btn-secondary" id="untickBtn" style="margin-top:0">Untick All</button></div>
@@ -947,7 +957,7 @@ function renderImportReview(el){
      <div class="import-desc">${esc(r.description)}</div>
      <div class="import-meta">${niceDate(r.date)}${r.hour!=null?' · '+String(r.hour).padStart(2,'0')+':00':''} · ${r.type}</div>
     </div>
-    <div style="text-align:right"><div class="num" style="font-weight:700">${r.type==='Income'?'+':'-'}${fmt(r.amount)}</div>
+    <div class="import-amt"><div class="num" style="font-weight:700">${r.type==='Income'?'+':'-'}${fmt(r.amount)}</div>
      <span class="reason ${r.reason}">${{confident:'Confident',guess:'Guess',review:'Needs Review',duplicate:'Duplicate'}[r.reason]}</span></div>
    </div>
    <div class="import-why">${esc(r.why)}</div>
@@ -990,9 +1000,25 @@ function renderImportReview(el){
   });
   saveState();ui.importRows=null;ui.screen=null;ui.tab='budget';render();
   toast(`Imported ${added} Entr${added===1?'y':'ies'}${learned?' · '+learned+' Rule'+(learned===1?'':'s')+' Learned':''}`);
+  const bal=totalBalance();
+  if(bal<0)setTimeout(()=>openOpeningBalanceModal(Math.ceil(-bal)),600);
  };
 }
 if(typeof window!=='undefined')window.CjayBudgetsImport={rowsFromPdfItems,rowsFromPdfText,categoriseImport,cashChargeSplit};
+/* ---------- Opening balance ---------- */
+function openOpeningBalanceModal(suggested){
+ const cur=Number(state.openingBalance)||0;
+ const prefill=suggested!=null?Math.max(0,Math.round(cur+suggested)):cur;
+ openModal(`<div class="modal-header"><h2>Opening Balance</h2><button class="close-x">&times;</button></div>
+  <div class="small soft" style="margin-bottom:14px">The money already in your account before your first entry here. Imported statements only cover their period, so without this your balance can look negative. ${suggested!=null?'The amount below is a guess that brings your balance to about ₦0 — edit it to what you actually had.':''}</div>
+  <div class="form-group"><label>Opening Balance</label>
+   <div class="amount-wrap"><span>${CUR}</span><input type="number" id="openingInput" inputmode="decimal" placeholder="0" value="${prefill||''}"></div></div>
+  <button class="btn btn-primary" id="saveOpeningBtn">Save Opening Balance</button>
+  ${suggested!=null?'<button class="btn btn-secondary" id="skipOpeningBtn">Skip For Now</button>':''}`);
+ $('saveOpeningBtn').onclick=()=>{state.openingBalance=Number($('openingInput').value)||0;
+  saveState();closeModal();render();toast('Opening Balance Saved');};
+ const sk=$('skipOpeningBtn');if(sk)sk.onclick=()=>{closeModal();render();};
+}
 /* ---------- Settings ---------- */
 function renderSettings(el){
  const dark=document.documentElement.dataset.theme==='dark';
@@ -1004,6 +1030,10 @@ function renderSettings(el){
    <div class="form-group" style="margin-bottom:4px"><label>Display Name</label>
     <input id="displayNameInput" placeholder="What Should We Call You?" maxlength="30" value="${esc(state.displayName)}"></div>
    <button class="btn btn-secondary" id="saveNameBtn">Save Name</button>
+   <div class="form-group" style="margin:16px 0 4px"><label>Opening Balance</label>
+    <div class="amount-wrap"><span>${CUR}</span><input type="number" id="openingBalanceInput" inputmode="decimal" placeholder="0" value="${Number(state.openingBalance)||''}"></div>
+    <div class="small soft">Money in your account before your first entry. Set this after importing a statement if your balance looks wrong or negative.</div></div>
+   <button class="btn btn-secondary" id="saveOpeningBalanceBtn">Save Opening Balance</button>
    <div class="set-row"><span class="chip-icon" style="background:var(--blue-soft);color:var(--blue)"><i class="fas ${dark?'fa-sun':'fa-moon'}"></i></span>
     <span><span class="row-title" style="display:block">Dark Mode</span><span class="row-sub">${dark?'On':'Off'}</span></span>
     <span class="spacer"></span><label class="switch"><input type="checkbox" id="darkToggle" ${dark?'checked':''}><span class="switch-track"></span></label></div>
@@ -1076,6 +1106,7 @@ function renderSettings(el){
  bindHeader();
  $('saveNameBtn').onclick=()=>{state.displayName=$('displayNameInput').value.trim();
   saveState();render();toast(state.displayName?'Nice To Meet You, '+state.displayName:'Name Cleared');};
+ $('saveOpeningBalanceBtn').onclick=()=>{state.openingBalance=Number($('openingBalanceInput').value)||0;saveState();render();toast('Opening Balance Saved');};
  $('darkToggle').onchange=e=>{const next=e.target.checked?'dark':'light';
   document.documentElement.dataset.theme=next;
   try{localStorage.setItem('cjay_budgets_theme',next);}catch(err){}render();};
@@ -1093,7 +1124,7 @@ function renderSettings(el){
  $('exportBtn').onclick=()=>{
   const blob=new Blob([JSON.stringify({entries:state.entries,savings:state.savings,
    budget:state.budget,goal:state.goal,goals:state.goals,displayName:state.displayName,
-   rules:state.rules,subs:state.subs,exportedAt:new Date().toISOString()},null,2)],{type:'application/json'});
+   rules:state.rules,subs:state.subs,openingBalance:state.openingBalance,exportedAt:new Date().toISOString()},null,2)],{type:'application/json'});
   const url=URL.createObjectURL(blob);const a=document.createElement('a');
   a.href=url;a.download='cjay-budgets-backup-'+todayISO()+'.json';
   document.body.appendChild(a);a.click();a.remove();URL.revokeObjectURL(url);
@@ -1112,6 +1143,7 @@ function renderSettings(el){
     if(typeof p.displayName==='string')state.displayName=p.displayName;
     if(Array.isArray(p.rules))state.rules=p.rules;
     if(p.subs)state.subs=p.subs;
+    state.openingBalance=Number(p.openingBalance)||0;
     saveState();render();toast('Backup Imported');}
   }catch(err){toast('Invalid Backup File');}};
   reader.readAsText(file);};
@@ -1119,7 +1151,7 @@ function renderSettings(el){
  $('printSavingsBtn').onclick=()=>{buildSavingsStatement(ui.year,ui.month);setTimeout(()=>window.print(),250);};
  $('clearAllBtn').onclick=()=>{
   if(!confirm('Delete ALL entries, savings, goals and rules? This cannot be undone.'))return;
-  state.entries=[];state.savings=[];state.goals=[];state.rules=[];state.subs={};
+  state.entries=[];state.savings=[];state.goals=[];state.rules=[];state.subs={};state.openingBalance=0;
   state.goal={enabled:false,label:'',target:0};
   saveState();render();toast('All Data Cleared');};
 }

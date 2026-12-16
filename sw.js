@@ -5,10 +5,10 @@
    to index.html, styles.css, or app.js.
    Otherwise users may keep seeing the cached version.
 
-   Current version: v2.2.1
+   Current version: v2.3.0
    ============================================================ */
 
-const CACHE_VERSION = 'v2.2.1';
+const CACHE_VERSION = 'v2.3.0';
 const CACHE_NAME = 'cjaybudgets-' + CACHE_VERSION;
 
 // App files — stale-while-revalidate

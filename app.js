@@ -29,7 +29,7 @@ let state={entries:[],savings:[],budget:{enabled:false,total:0,envelopes:[]},
  goal:{enabled:false,label:'',target:0},goals:[],displayName:'',rules:[],subs:{},openingBalance:0};
 let settings={lastBudgetSync:null,lastSavingsSync:null,plum:false};
 let ui={tab:'budget',screen:null,year:new Date().getFullYear(),month:new Date().getMonth(),
- search:'',viewOnly:false,importRows:null,fabOpen:false};
+ search:'',searchActive:false,viewOnly:false,importRows:null,fabOpen:false};
 let tokenClient=null,accessToken=null,gapiReady=false,tokenResolvers=[];
 const $=id=>document.getElementById(id);
 function uid(){return Date.now().toString(36)+Math.random().toString(36).slice(2,8);}
@@ -86,9 +86,22 @@ function goalSaved(goal){
 function greetingWord(){const h=new Date().getHours();return h<12?'Good Morning':h<17?'Good Afternoon':'Good Evening';}
 /* ---------- Modal / toast ---------- */
 const overlay=$('modalOverlay'),modal=$('modalContent');
-function openModal(html){modal.innerHTML=html;overlay.classList.add('active');
- const c=modal.querySelector('.close-x');if(c)c.onclick=closeModal;}
-function closeModal(){overlay.classList.remove('active');modal.innerHTML='';}
+let modalOpen=false;
+function hideModal(){modalOpen=false;overlay.classList.remove('active');modal.innerHTML='';}
+function openModal(html){
+ const wasOpen=modalOpen;
+ modal.innerHTML=html;overlay.classList.add('active');modalOpen=true;
+ const c=modal.querySelector('.close-x');if(c)c.onclick=closeModal;
+ /* Replacing one modal with another (detail -> edit) stays one history level */
+ if(!wasOpen)pushNav({modal:true,fab:false},{replaceIfFab:true});
+}
+function closeModal(){
+ if(!modalOpen)return;
+ hideModal();
+ /* Consume the modal's history entry so back doesn't reopen a saved form;
+    popstate then re-renders the screen underneath. */
+ if(!applyingPop&&navStack[navIndex]&&navStack[navIndex].modal)history.back();
+}
 overlay.addEventListener('click',e=>{if(e.target===overlay)closeModal();});
 let toastTimer=null;
 function toast(msg,actionLabel,actionFn){const el=$('toast');el.innerHTML='';
@@ -98,9 +111,109 @@ function toast(msg,actionLabel,actionFn){const el=$('toast');el.innerHTML='';
  el.classList.add('show');clearTimeout(toastTimer);
  toastTimer=setTimeout(()=>el.classList.remove('show'),3500);}
 /* ---------- Navigation / FAB ---------- */
-function switchTab(tab){ui.tab=tab;ui.screen=null;ui.fabOpen=false;render();window.scrollTo(0,0);}
-function openScreen(name){ui.screen=name;ui.fabOpen=false;render();window.scrollTo(0,0);}
-function goBack(){ui.screen=null;render();window.scrollTo(0,0);}
+/* In-app history: every tab, sub-screen, speed-dial and modal is a history
+   entry, so the phone/browser back button unwinds one level at a time and
+   only exits the app from Budget home with nothing open. navStack mirrors
+   the browser stack (index stored in each history state) so multi-level
+   jumps (in-app arrow, import confirm) stay in sync. */
+let navStack=[],navIndex=-1,applyingPop=false;
+function navSnapshot(extra){
+ return Object.assign({cb:1,idx:navIndex,tab:ui.tab,screen:ui.screen,
+  modal:modalOpen,fab:ui.fabOpen,search:!!ui.searchActive,scroll:0},extra||{});
+}
+function sameNav(a,b){return a&&b&&a.tab===b.tab&&a.screen===b.screen&&
+ !!a.modal===!!b.modal&&!!a.fab===!!b.fab&&!!a.search===!!b.search;}
+function pushNav(extra,opts){
+ opts=opts||{};
+ if(navIndex<0)return; /* before initNav (boot) */
+ const cur=navStack[navIndex];
+ const next=navSnapshot(extra);
+ if(sameNav(cur,next))return; /* guard duplicate pushes */
+ /* Remember where the current screen was scrolled to */
+ cur.scroll=window.scrollY||0;
+ try{history.replaceState(cur,'');}catch(e){}
+ if(opts.replace||(opts.replaceIfFab&&cur.fab)){
+  next.idx=navIndex;navStack[navIndex]=next;
+  try{history.replaceState(next,'');}catch(e){}
+  return;
+ }
+ navStack.length=navIndex+1; /* drop any forward entries */
+ navIndex++;next.idx=navIndex;navStack.push(next);
+ try{history.pushState(next,'');}catch(e){}
+}
+function applyNav(st){
+ applyingPop=true;
+ ui.tab=st.tab||'budget';ui.screen=st.screen||null;ui.fabOpen=!!st.fab;
+ ui.searchActive=!!st.search;
+ if(!st.search)ui.search='';
+ if(st.screen==='importReview'&&!ui.importRows){
+  /* Forward into a consumed review: land on the import screen instead */
+  ui.screen='import';st.screen='import';
+  try{history.replaceState(st,'');}catch(e){}
+ }
+ if(st.modal&&!modalOpen){
+  /* Forward into a modal whose content is gone: treat as closed */
+  st.modal=false;
+  try{history.replaceState(st,'');}catch(e){}
+ }
+ if(!st.modal&&modalOpen)hideModal();
+ render();
+ window.scrollTo(0,st.scroll||0);
+ applyingPop=false;
+}
+function initNav(){
+ if('scrollRestoration' in history)history.scrollRestoration='manual';
+ const base=navSnapshot({idx:0,tab:'budget',screen:null,modal:false,fab:false,search:false});
+ navStack=[base];navIndex=0;
+ try{history.replaceState(base,'');}catch(e){}
+ window.addEventListener('popstate',e=>{
+  const st=e.state;
+  if(!st||st.cb!==1)return; /* not one of ours: let the browser leave */
+  navIndex=(typeof st.idx==='number')?st.idx:0;
+  navStack[navIndex]=st;
+  applyNav(st);
+ });
+}
+function switchTab(tab){
+ if(tab===ui.tab&&!ui.screen&&!ui.fabOpen&&!modalOpen){window.scrollTo(0,0);return;}
+ ui.tab=tab;ui.screen=null;ui.fabOpen=false;ui.search='';ui.searchActive=false;
+ pushNav({tab:tab,screen:null,modal:false,fab:false,search:false},{replaceIfFab:true});
+ render();window.scrollTo(0,0);
+}
+function openScreen(name){
+ if(ui.screen===name&&!ui.fabOpen)return;
+ ui.screen=name;ui.fabOpen=false;
+ pushNav({screen:name,modal:false,fab:false,search:false},{replaceIfFab:true});
+ render();window.scrollTo(0,0);
+}
+function goBack(){
+ /* In-app arrow: exactly one level, except it leaves a searched list fully */
+ if(navIndex>0){
+  const cur=navStack[navIndex];
+  if(cur&&cur.search){
+   for(let i=navIndex-1;i>=0;i--){
+    if(!navStack[i].screen&&!navStack[i].modal&&!navStack[i].fab){
+     history.go(i-navIndex);return;
+    }
+   }
+  }
+  history.back();return;
+ }
+ ui.screen=null;render();window.scrollTo(0,0);
+}
+function navUnwindToBudgetHome(){
+ for(let i=navIndex;i>=0;i--){
+  const st=navStack[i];
+  if(st.tab==='budget'&&!st.screen&&!st.modal&&!st.fab){
+   if(i<navIndex)history.go(i-navIndex);
+   else{ui.tab='budget';ui.screen=null;render();}
+   return;
+  }
+ }
+ ui.tab='budget';ui.screen=null;ui.fabOpen=false;
+ pushNav({tab:'budget',screen:null,modal:false,fab:false,search:false},{replace:true});
+ render();
+}
 function fabOptions(){
  if(ui.viewOnly||ui.screen)return null;
  if(ui.tab==='budget')return[
@@ -220,6 +333,8 @@ function renderAllEntries(el){
  bindBack();bindEntryRows(el);
  $('prevM').onclick=()=>{ui.month--;if(ui.month<0){ui.month=11;ui.year--;}render();};
  $('nextM').onclick=()=>{ui.month++;if(ui.month>11){ui.month=0;ui.year++;}render();};
+ $('searchInput').onfocus=()=>{if(!ui.searchActive){ui.searchActive=true;
+   pushNav({search:true});}};
  $('searchInput').oninput=e=>{ui.search=e.target.value;const v=e.target.value;render();
   const inp=$('searchInput');inp.focus();inp.setSelectionRange(v.length,v.length);};
  $('addEntryBtn').onclick=()=>openEntryModal(null,'Expense');
@@ -998,7 +1113,7 @@ function renderImportReview(el){
     }
    }
   });
-  saveState();ui.importRows=null;ui.screen=null;ui.tab='budget';render();
+  saveState();ui.importRows=null;navUnwindToBudgetHome();
   toast(`Imported ${added} Entr${added===1?'y':'ies'}${learned?' · '+learned+' Rule'+(learned===1?'':'s')+' Learned':''}`);
   const bal=totalBalance();
   if(bal<0)setTimeout(()=>openOpeningBalanceModal(Math.ceil(-bal)),600);
@@ -1322,11 +1437,14 @@ function boot(){
   state.goals=[{id:'vg1',label:'Emergency Fund',target:120000,note:'Three Months Of Breathing Room',icon:'fa-shield-halved'}];
  }
  document.querySelectorAll('#bottomNav button').forEach(b=>b.onclick=()=>switchTab(b.dataset.tab));
- $('fabBtn').onclick=()=>{ui.fabOpen=!ui.fabOpen;renderFab();};
+ $('fabBtn').onclick=()=>{
+  if(ui.fabOpen){history.back();} /* popstate closes the dial */
+  else{ui.fabOpen=true;pushNav({fab:true});renderFab();}};
  document.addEventListener('click',e=>{
-  if(ui.fabOpen&&!e.target.closest('#fabWrap')){ui.fabOpen=false;renderFab();}});
+  if(ui.fabOpen&&!e.target.closest('#fabWrap'))history.back();});
  window.addEventListener('sw-update-available',()=>{
   toast('Update Available','Refresh',()=>location.reload());});
+ initNav();
  render();
  const ls=$('loadingScreen');if(ls)ls.remove();
  maybeOnboard();

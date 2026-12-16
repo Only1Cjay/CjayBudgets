@@ -1084,19 +1084,19 @@ function renderSettings(el){
    <div class="small soft" style="margin-bottom:6px">Questions, feedback or a bug to report — reach out:</div>
    <a class="contact-row" href="https://wa.me/2348109275985" target="_blank" rel="noopener">
     <span class="chip-icon" style="background:var(--green-soft);color:var(--green)"><i class="fab fa-whatsapp"></i></span>
-    <span><span class="row-title" style="display:block">WhatsApp</span><span class="row-sub">+234 810 927 5985</span></span>
+    <span><span class="row-title" style="display:block">WhatsApp</span></span>
     <i class="fas fa-arrow-up-right-from-square chev" style="margin-left:auto;color:var(--muted);font-size:12px"></i></a>
    <a class="contact-row" href="mailto:only1cjay3@gmail.com">
     <span class="chip-icon" style="background:var(--blue-soft);color:var(--blue)"><i class="fas fa-envelope"></i></span>
-    <span><span class="row-title" style="display:block">Email</span><span class="row-sub">only1cjay3@gmail.com</span></span>
+    <span><span class="row-title" style="display:block">Email</span></span>
     <i class="fas fa-arrow-up-right-from-square chev" style="margin-left:auto;color:var(--muted);font-size:12px"></i></a>
    <a class="contact-row" href="https://t.me/Only1Cjay" target="_blank" rel="noopener">
     <span class="chip-icon" style="background:rgba(6,182,212,.13);color:#06b6d4"><i class="fab fa-telegram"></i></span>
-    <span><span class="row-title" style="display:block">Telegram</span><span class="row-sub">@Only1Cjay</span></span>
+    <span><span class="row-title" style="display:block">Telegram</span></span>
     <i class="fas fa-arrow-up-right-from-square chev" style="margin-left:auto;color:var(--muted);font-size:12px"></i></a>
    <a class="contact-row" href="https://github.com/Only1Cjay" target="_blank" rel="noopener">
     <span class="chip-icon" style="background:var(--card2);color:var(--text)"><i class="fab fa-github"></i></span>
-    <span><span class="row-title" style="display:block">GitHub</span><span class="row-sub">Only1Cjay</span></span>
+    <span><span class="row-title" style="display:block">GitHub</span></span>
     <i class="fas fa-arrow-up-right-from-square chev" style="margin-left:auto;color:var(--muted);font-size:12px"></i></a>
   </div>
   <div class="section-head"><h3>Danger Zone</h3></div>

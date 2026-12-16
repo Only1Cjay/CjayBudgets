@@ -73,8 +73,8 @@ html[data-theme="dark"] .progress{background:rgba(255,255,255,.08)}
 .bottom-nav button i{font-size:18px}
 .bottom-nav button.active{background:var(--blue-soft);color:var(--blue)}
 .fab-wrap{position:fixed;right:max(20px,calc(50% - 260px));bottom:calc(104px + env(safe-area-inset-bottom));z-index:45;display:flex;flex-direction:column;align-items:flex-end;gap:10px}
-.fab{width:58px;height:58px;border-radius:50%;background:var(--blue);color:#fff;font-size:22px;box-shadow:0 10px 24px rgba(46,125,209,.4);display:grid;place-items:center;transition:transform .2s}
-.fab.open{transform:rotate(45deg)}
+.fab-btn{width:58px;height:58px;border-radius:50%;background:var(--blue);color:#fff;font-size:22px;box-shadow:0 10px 24px rgba(46,125,209,.4);display:grid;place-items:center;transition:transform .2s}
+.fab-btn.open{transform:rotate(45deg)}
 .fab-dial{display:flex;flex-direction:column;align-items:flex-end;gap:8px;animation:fade .18s ease}
 .fab-dial button{display:flex;align-items:center;gap:10px;background:var(--card);border:1px solid var(--line);border-radius:99px;padding:10px 16px 10px 12px;font-weight:700;font-size:13.5px;box-shadow:0 8px 20px rgba(18,21,31,.12)}
 .fab-dial .chip-icon{width:32px;height:32px;border-radius:10px;font-size:13px}
